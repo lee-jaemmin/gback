@@ -1549,21 +1549,13 @@ def add_reservation_payload_websocket_tasks(
     )
 
 
-@app.post(
-    "/tables/{table_id}/register-reservation",
-    response_model=schemas.ReservationResponse,
-)
-async def register_reservation(
+def _register_reservation_and_broadcast( # 예약 등록 공통 처리 함수
     table_id: str,
     register: schemas.ReservationCreate,
     background_tasks: BackgroundTasks,
-    firebase_claims: dict = Depends(get_verified_firebase_claims),
-    db: Session = Depends(get_db),
+    db_user: models.User,
+    db: Session,
 ):
-    current_user_id = firebase_claims["uid"]
-    db_user = crud.get_user(db, current_user_id)
-    if db_user is None:
-        return "CURRENT USER NOT FOUND"
     result = crud.register_reservation(db, register, table_id, db_user)
     if result == "PHONE VERIFICATION NEEDED":
         raise HTTPException(status_code=403, detail="Phone verification needed")
@@ -1624,6 +1616,66 @@ async def register_reservation(
             {"#{매장명}": db_company.name, "#{테이블이름}": db_table.tablename},
         )
     return reservation
+
+
+@app.post(
+    "/tables/{table_id}/register-reservation",
+    response_model=schemas.ReservationResponse,
+)
+async def register_customer_reservation(
+    table_id: str,
+    register: schemas.CustomerReservationCreate,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = crud.get_user(db, firebase_claims["uid"])
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if db_user.role != "customer":
+        raise HTTPException(status_code=403, detail="Permission Denied")
+    if not db_user.phone_verified or not db_user.phonenumber:
+        raise HTTPException(status_code=403, detail="Phone verification needed")
+
+    reservation_create = schemas.ReservationCreate(
+        reservation_time=register.reservation_time,
+        customer_name=db_user.username,
+        customer_phone=db_user.phonenumber,
+        bid_price=register.bid_price,
+        is_fixed=False,
+        purchases=register.purchases,
+    )
+    return _register_reservation_and_broadcast(
+        table_id,
+        reservation_create,
+        background_tasks,
+        db_user,
+        db,
+    )
+
+
+@app.post(
+    "/staff/tables/{table_id}/register-reservation",
+    response_model=schemas.ReservationResponse,
+)
+async def register_staff_reservation(
+    table_id: str,
+    register: schemas.ReservationCreate,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = crud.get_user(db, firebase_claims["uid"])
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    return _register_reservation_and_broadcast(
+        table_id,
+        register,
+        background_tasks,
+        db_user,
+        db,
+    )
 
 
 @app.get("/reservations/{reservation_id}", response_model=schemas.ReservationResponse)

@@ -1196,7 +1196,7 @@ def register_reservation(
     )
 
     if user.role == "customer":
-        if not user.phone_verified:
+        if not user.phone_verified or not user.phonenumber:
             return "PHONE VERIFICATION NEEDED"
         count = (
             db.query(Reservation)
@@ -1223,7 +1223,11 @@ def register_reservation(
     db_reservation = Reservation(
         table_id=table_id,
         reservation_time=reservation_input.reservation_time,
-        customer_name=reservation_input.customer_name,
+        customer_name=(
+            user.username
+            if user.role == "customer"
+            else reservation_input.customer_name
+        ),
         customer_phone=(
             user.phonenumber
             if user.role == "customer"

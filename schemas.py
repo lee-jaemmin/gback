@@ -464,6 +464,12 @@ class ReservationBase(BaseModel):
 class ReservationCreate(ReservationBase):
     purchases: list[ReservationInputBase] = Field(default_factory=list)
     # 객체 하나 당 리스트 한 개. 중복 사용의 위험을 줄여줌.
+
+
+class CustomerReservationCreate(BaseModel):
+    reservation_time: datetime
+    bid_price: Optional[int] = None
+    purchases: list[ReservationInputBase] = Field(default_factory=list)
     
 class ReservationUpdate(BaseModel):
     reservation_time: Optional[datetime] = None
