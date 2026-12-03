@@ -139,6 +139,11 @@ class TableMaster(Base):
         back_populates="table",
         cascade="all, delete-orphan",
     )
+    text_purchases = relationship(
+        "TableTextPurchase",
+        back_populates="table",
+        cascade="all, delete-orphan",
+    )
 
     reservations = relationship(
         "Reservation",
@@ -225,6 +230,32 @@ class TablePurchase(Base):
 
     table = relationship("TableMaster", back_populates="purchases")
     item = relationship("Item", back_populates="table_purchases")
+
+
+class TableTextPurchase(Base):
+    __tablename__ = "table_text_purchases"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    table_id = Column(
+        String,
+        ForeignKey("table_master.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    description = Column(Text, nullable=False)
+    price = Column(Integer, default=0, nullable=False)
+    created_by_id = Column(
+        String,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_by_name = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
+    )
+
+    table = relationship("TableMaster", back_populates="text_purchases")
 
 
 class TablePurchaseLog(Base):
@@ -371,6 +402,11 @@ class TableHistory(Base):
         back_populates="history",
         cascade="all, delete-orphan",
     )
+    table_text_purchase_histories = relationship(
+        "TableTextPurchaseHistory",
+        back_populates="history",
+        cascade="all, delete-orphan",
+    )
 
 
 class TableHistoryPurchase(Base):
@@ -389,6 +425,29 @@ class TableHistoryPurchase(Base):
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     history = relationship("TableHistory", back_populates="table_history_purchases")
+
+
+class TableTextPurchaseHistory(Base):
+    __tablename__ = "table_text_purchase_histories"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    history_id = Column(
+        Integer,
+        ForeignKey("table_histories.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    description = Column(Text, nullable=False)
+    price = Column(Integer, default=0, nullable=False)
+    created_by_id = Column(String, nullable=True)
+    created_by_name = Column(String, nullable=True)
+    purchased_at = Column(DateTime(timezone=True), nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    history = relationship(
+        "TableHistory",
+        back_populates="table_text_purchase_histories",
+    )
 
 
 class Notification(Base):

@@ -7,10 +7,12 @@ from models import (
     ItemCategory,
     Item,
     TablePurchase,
+    TableTextPurchase,
     Reservation,
     ReservationPurchase,
     TableHistory,
     TableHistoryPurchase,
+    TableTextPurchaseHistory,
     TablePurchaseLog,
     Notification,
     BidList,
@@ -45,6 +47,8 @@ from schemas import (
     JoinCompanyWithCode,
     ChangeSection,
     PurchaseBatchCreate,
+    TableTextPurchaseCreate,
+    TableTextPurchaseUpdate,
 )
 from typing import Optional
 from datetime import datetime, UTC, date, time, timedelta
@@ -76,10 +80,11 @@ def recalculate_table_total_price(db: Session, table_id: str):
         return None
 
     logs = get_purchase_logs(db, table_id)
+    text_purchases = get_text_purchases_by_table(db, table_id)
 
     db_table.total_price = (db_table.base_price or 0) + sum(
         log.total_price for log in logs
-    )
+    ) + sum(purchase.price for purchase in text_purchases)
 
     return db_table
 
@@ -919,7 +924,142 @@ def build_purchase_summary(db: Session, table_id: str) -> list[str]:
         purchase_dict[purchase.batch_id].append(item_str)
 
     summary = [", ".join(items) for items in purchase_dict.values()]
+    summary.extend(
+        purchase.description for purchase in get_text_purchases_by_table(db, table_id)
+    )
     return summary
+
+
+def get_text_purchase(db: Session, purchase_id: int):
+    return (
+        db.query(TableTextPurchase)
+        .filter(TableTextPurchase.id == purchase_id)
+        .first()
+    )
+
+
+def get_text_purchases_by_table(db: Session, table_id: str):
+    return (
+        db.query(TableTextPurchase)
+        .filter(TableTextPurchase.table_id == table_id)
+        .order_by(TableTextPurchase.created_at.asc(), TableTextPurchase.id.asc())
+        .all()
+    )
+
+
+def create_text_purchase(
+    db: Session,
+    table_id: str,
+    purchase: TableTextPurchaseCreate,
+    user: User,
+):
+    db_table = (
+        db.query(TableMaster)
+        .filter(TableMaster.id == table_id)
+        .with_for_update()
+        .first()
+    )
+    if db_table is None:
+        return None
+
+    if db_table.status == "available":
+        db_table.status = "inuse"
+        db_table.registered_at = datetime.now(UTC)
+
+    db_purchase = TableTextPurchase(
+        table_id=db_table.id,
+        description=purchase.description,
+        price=purchase.price,
+        created_by_id=user.id,
+        created_by_name=user.username,
+    )
+    db.add(db_purchase)
+    db.flush()
+    recalculate_table_total_price(db, db_table.id)
+    db_table.purchase_summary = build_purchase_summary(db, db_table.id)
+    db.commit()
+    db.refresh(db_purchase)
+    db.refresh(db_table)
+    return db_purchase, db_table
+
+
+def update_text_purchase(
+    db: Session,
+    purchase_id: int,
+    purchase_update: TableTextPurchaseUpdate,
+):
+    existing = get_text_purchase(db, purchase_id)
+    if existing is None:
+        return None
+
+    db_table = (
+        db.query(TableMaster)
+        .filter(TableMaster.id == existing.table_id)
+        .with_for_update()
+        .first()
+    )
+    db_purchase = (
+        db.query(TableTextPurchase)
+        .filter(TableTextPurchase.id == purchase_id)
+        .with_for_update()
+        .first()
+    )
+    if db_table is None or db_purchase is None:
+        return None
+
+    if purchase_update.description is not None:
+        db_purchase.description = purchase_update.description
+    if purchase_update.price is not None:
+        db_purchase.price = purchase_update.price
+
+    db.flush()
+    recalculate_table_total_price(db, db_table.id)
+    db_table.purchase_summary = build_purchase_summary(db, db_table.id)
+    db.commit()
+    db.refresh(db_purchase)
+    db.refresh(db_table)
+    return db_purchase, db_table
+
+
+def delete_text_purchase(db: Session, purchase_id: int):
+    existing = get_text_purchase(db, purchase_id)
+    if existing is None:
+        return None
+
+    db_table = (
+        db.query(TableMaster)
+        .filter(TableMaster.id == existing.table_id)
+        .with_for_update()
+        .first()
+    )
+    db_purchase = (
+        db.query(TableTextPurchase)
+        .filter(TableTextPurchase.id == purchase_id)
+        .with_for_update()
+        .first()
+    )
+    if db_table is None or db_purchase is None:
+        return None
+
+    db.delete(db_purchase)
+    db.flush()
+    recalculate_table_total_price(db, db_table.id)
+    db_table.purchase_summary = build_purchase_summary(db, db_table.id)
+    db.commit()
+    db.refresh(db_table)
+    return db_table
+
+
+def get_text_purchase_histories_by_history(db: Session, history_id: int):
+    return (
+        db.query(TableTextPurchaseHistory)
+        .filter(TableTextPurchaseHistory.history_id == history_id)
+        .order_by(
+            TableTextPurchaseHistory.purchased_at.asc(),
+            TableTextPurchaseHistory.id.asc(),
+        )
+        .all()
+    )
 
 
 # ========================
@@ -1736,6 +1876,7 @@ def table_out(
         return "TABLE_NOT_USING"
 
     db_purchases = get_purchases_by_table(db, table_id)
+    db_text_purchases = get_text_purchases_by_table(db, table_id)
     # 해당 테이블의 구매 리스트 ex. 호세3, 모엣1, 잭다니엘2 ...
     # 아웃 시킬 때 db에서 내역을 날린다면, 현재 사용 중인 기록만 남게 됨.
 
@@ -1795,8 +1936,22 @@ def table_out(
             )
             db.add(db_history_purchase)
 
+    for purchase in db_text_purchases:
+        if db_history is not None:
+            db_text_purchase_history = TableTextPurchaseHistory(
+                history_id=db_history.id,
+                description=purchase.description,
+                price=purchase.price,
+                created_by_id=purchase.created_by_id,
+                created_by_name=purchase.created_by_name,
+                purchased_at=purchase.created_at,
+            )
+            db.add(db_text_purchase_history)
+
     # 이제 구매 내역 지우기
     for purchase in db_purchases:
+        db.delete(purchase)
+    for purchase in db_text_purchases:
         db.delete(purchase)
 
     db_logs = get_purchase_logs(db, table_id)
@@ -1934,6 +2089,7 @@ def reregister_table(
         return "History already re-registered"
 
     db_history_purchases = get_history_purchases_by_history(db, history_id)
+    db_text_purchase_histories = get_text_purchase_histories_by_history(db, history_id)
 
     db_table = get_table(db, table_id)
     if db_table is None:
@@ -1943,7 +2099,7 @@ def reregister_table(
         return "Table already in use"
 
     db_log_histories = get_log_histories(db, db_history.id)
-    if not db_log_histories:
+    if not db_log_histories and not db_text_purchase_histories:
         return "Log not found"
 
     # 일반 정보 옮기기
@@ -1969,7 +2125,19 @@ def reregister_table(
             total_price=hp.quantity * hp.unit_price,
         )
         db.add(db_purchase)
-    total_price = sum(hp.unit_price * hp.quantity for hp in db_history_purchases)
+    for text_purchase in db_text_purchase_histories:
+        db_text_purchase = TableTextPurchase(
+            table_id=db_table.id,
+            description=text_purchase.description,
+            price=text_purchase.price,
+            created_by_id=text_purchase.created_by_id,
+            created_by_name=text_purchase.created_by_name,
+            created_at=text_purchase.purchased_at,
+        )
+        db.add(db_text_purchase)
+    total_price = sum(
+        hp.unit_price * hp.quantity for hp in db_history_purchases
+    ) + sum(purchase.price for purchase in db_text_purchase_histories)
     db_table.total_price = total_price
     db.flush()
 
@@ -2076,6 +2244,7 @@ def reset_daily_state(db: Session):
 
         # 현재 테이블 구매 내역 삭제
         db.query(TablePurchase).delete(synchronize_session=False)
+        db.query(TableTextPurchase).delete(synchronize_session=False)
 
         now_kst = datetime.now(KST)
         companies = db.query(Company).all()
@@ -2133,8 +2302,11 @@ def move_table(db: Session, from_table_id: str, to_table_id: str):
         return "TO TABLE ALREADY IN USE"
 
     from_table_purchases = get_purchases_by_table(db, from_table_id)
+    from_text_purchases = get_text_purchases_by_table(db, from_table_id)
 
     for purchase in from_table_purchases:
+        purchase.table_id = to_table_id
+    for purchase in from_text_purchases:
         purchase.table_id = to_table_id
 
     db_to.customer = db_from.customer

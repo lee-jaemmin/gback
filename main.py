@@ -893,8 +893,8 @@ def delete_table(
     db_user = crud.get_user(db, user_id)
     if db_user is None:
         raise HTTPException(status_code=404, detail="User not found")
-    db_table = crud.delete_table(db, table_id)
-    if db_table is False:
+    db_table = crud.get_table(db, table_id)
+    if db_table is None:
         raise HTTPException(status_code=404, detail="Table not found")
     is_company_staff = db_user.company_id == db_table.company_id and db_user.role in {
         "owner",
@@ -902,7 +902,10 @@ def delete_table(
         "user",
     }
     if not is_company_staff:
-        raise HTTPException(status_code=409, detail="Permission Denied")
+        raise HTTPException(status_code=403, detail="Permission Denied")
+    result = crud.delete_table(db, table_id)
+    if result is False:
+        raise HTTPException(status_code=404, detail="Table not found")
     return {"message": "Table deleted successfully"}
 
 
@@ -1321,6 +1324,46 @@ def delete_item(item_id: int, db: Session = Depends(get_db)):
 # =====================
 # PURCHASE API
 # =====================
+def _get_company_staff_for_table(
+    db: Session,
+    firebase_claims: dict,
+    table_id: str,
+):
+    db_user = crud.get_user(db, firebase_claims["uid"])
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    db_table = crud.get_table(db, table_id)
+    if db_table is None:
+        raise HTTPException(status_code=404, detail="Table not found")
+    is_company_staff = (
+        db_user.company_id == db_table.company_id
+        and db_user.role in {"owner", "admin", "user"}
+    )
+    if not is_company_staff:
+        raise HTTPException(status_code=403, detail="Permission Denied")
+    return db_user, db_table
+
+
+def _add_table_websocket_tasks(
+    background_tasks: BackgroundTasks,
+    db_table: models.TableMaster,
+):
+    staff_payload = schemas.TableResponse.model_validate(db_table).model_dump(mode="json")
+    customer_payload = schemas.CustomerTableResponse.model_validate(
+        db_table
+    ).model_dump(mode="json")
+    background_tasks.add_task(
+        manager.broadcast,
+        db_table.company_id,
+        {"type": "table_updated", "payload": staff_payload},
+    )
+    background_tasks.add_task(
+        manager.broadcast,
+        f"customer:{db_table.company_id}",
+        {"type": "table_updated", "payload": customer_payload},
+    )
+
+
 # @app.post("/purchases", response_model=schemas.TablePurchaseResponse)
 # async def create_purchase(
 #     purchase: schemas.TablePurchaseCreate,
@@ -1388,6 +1431,80 @@ async def register_purchase(
         },
     )
     return result
+
+
+@app.get(
+    "/tables/{table_id}/text-purchases",
+    response_model=list[schemas.TableTextPurchaseResponse],
+)
+def read_text_purchases_by_table(
+    table_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff_for_table(db, firebase_claims, table_id)
+    return crud.get_text_purchases_by_table(db, table_id)
+
+
+@app.post(
+    "/tables/{table_id}/text-purchases",
+    response_model=schemas.TableTextPurchaseResponse,
+)
+async def create_text_purchase(
+    table_id: str,
+    purchase: schemas.TableTextPurchaseCreate,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user, _ = _get_company_staff_for_table(db, firebase_claims, table_id)
+    result = crud.create_text_purchase(db, table_id, purchase, db_user)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Table not found")
+    db_purchase, db_table = result
+    _add_table_websocket_tasks(background_tasks, db_table)
+    return db_purchase
+
+
+@app.patch(
+    "/text-purchases/{purchase_id}",
+    response_model=schemas.TableTextPurchaseResponse,
+)
+async def update_text_purchase(
+    purchase_id: int,
+    purchase_update: schemas.TableTextPurchaseUpdate,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_purchase = crud.get_text_purchase(db, purchase_id)
+    if db_purchase is None:
+        raise HTTPException(status_code=404, detail="Text purchase not found")
+    _get_company_staff_for_table(db, firebase_claims, db_purchase.table_id)
+    result = crud.update_text_purchase(db, purchase_id, purchase_update)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Text purchase not found")
+    updated_purchase, db_table = result
+    _add_table_websocket_tasks(background_tasks, db_table)
+    return updated_purchase
+
+
+@app.delete("/text-purchases/{purchase_id}")
+async def delete_text_purchase(
+    purchase_id: int,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_purchase = crud.get_text_purchase(db, purchase_id)
+    if db_purchase is None:
+        raise HTTPException(status_code=404, detail="Text purchase not found")
+    _get_company_staff_for_table(db, firebase_claims, db_purchase.table_id)
+    db_table = crud.delete_text_purchase(db, purchase_id)
+    if db_table is None:
+        raise HTTPException(status_code=404, detail="Text purchase not found")
+    _add_table_websocket_tasks(background_tasks, db_table)
+    return {"message": "Text purchase deleted successfully"}
 
 
 @app.get("/purchases/{purchase_id}", response_model=schemas.TablePurchaseResponse)
@@ -1720,6 +1837,12 @@ def read_reservations_by_table(
     db_user = crud.get_user(db, current_user_id)
     if db_user is None:
         raise HTTPException(status_code=403, detail="User not found")
+    is_company_staff = (
+        db_user.company_id == db_table.company_id
+        and db_user.role in {"owner", "admin", "user"}
+    )
+    if not is_company_staff:
+        raise HTTPException(status_code=403, detail="Permission Denied")
 
     db_reservations = crud.get_reservations_by_table(db, table_id)
     return db_reservations
@@ -1735,10 +1858,18 @@ def read_reservation_bids_by_table(
     db: Session = Depends(get_db),
 ):
     current_user_id = firebase_claims["uid"]
-    if crud.get_user(db, current_user_id) is None:
+    db_user = crud.get_user(db, current_user_id)
+    if db_user is None:
         raise HTTPException(status_code=403, detail="User not found")
-    if crud.get_table(db, table_id) is None:
+    db_table = crud.get_table(db, table_id)
+    if db_table is None:
         raise HTTPException(status_code=404, detail="Table not found")
+    is_company_staff = (
+        db_user.company_id == db_table.company_id
+        and db_user.role in {"owner", "admin", "user"}
+    )
+    if not is_company_staff:
+        raise HTTPException(status_code=403, detail="Permission Denied")
 
     return crud.get_reservations_by_table(db, table_id)
 
@@ -2058,8 +2189,15 @@ async def delete_reservation(
 )
 def read_reservations_by_table_public(
     table_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
+    db_user = crud.get_user(db, firebase_claims["uid"])
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if db_user.role != "customer":
+        raise HTTPException(status_code=403, detail="Permission Denied")
+
     db_table = crud.get_table(db, table_id)
     if db_table is None:
         raise HTTPException(status_code=404, detail="Table not found")
@@ -2501,16 +2639,54 @@ def read_history_purchases_by_history(history_id: int, db: Session = Depends(get
     return crud.get_history_purchases_by_history(db, history_id)
 
 
+@app.get(
+    "/histories/{history_id}/text-purchases",
+    response_model=list[schemas.TableTextPurchaseHistoryResponse],
+)
+def read_text_purchase_histories(
+    history_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = crud.get_user(db, firebase_claims["uid"])
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    db_history = crud.get_history(db, history_id)
+    if db_history is None:
+        raise HTTPException(status_code=404, detail="History not found")
+    is_company_staff = (
+        db_user.company_id == db_history.company_id
+        and db_user.role in {"owner", "admin", "user"}
+    )
+    if not is_company_staff:
+        raise HTTPException(status_code=403, detail="Permission Denied")
+    return crud.get_text_purchase_histories_by_history(db, history_id)
+
+
 @app.post("/tables/{table_id}/re-register/histories/{history_id}")
 async def reregister_history(
     table_id: str,
     history_id: int,
     background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
+    db_user = crud.get_user(db, firebase_claims["uid"])
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
     db_table = crud.get_table(db, table_id)
     if db_table is None:
         raise HTTPException(status_code=404, detail="Table not found")
+    db_history = crud.get_history(db, history_id)
+    if db_history is None:
+        raise HTTPException(status_code=404, detail="History not found")
+    is_company_staff = (
+        db_user.company_id == db_table.company_id
+        and db_user.company_id == db_history.company_id
+        and db_user.role in {"owner", "admin", "user"}
+    )
+    if not is_company_staff:
+        raise HTTPException(status_code=403, detail="Permission Denied")
     result = crud.reregister_table(db, history_id, table_id)
     if result == "History not found":
         raise HTTPException(status_code=404, detail="History not found")
@@ -2568,6 +2744,8 @@ async def move_table(
     db_to_table = crud.get_table(db, to_table_id)
     if db_to_table is None:
         raise HTTPException(status_code=404, detail="TO TABLE NOT FOUND")
+    if db_to_table.company_id != db_from_table.company_id:
+        raise HTTPException(status_code=403, detail="COMPANY ACCESS DENIED")
 
     db_company = crud.get_company(db, db_from_table.company_id)
     if db_company is None:

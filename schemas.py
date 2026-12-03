@@ -346,6 +346,48 @@ class TablePurchaseResponse(BaseModel):
     class Config:
         from_attributes = True
 
+
+class TableTextPurchaseCreate(BaseModel):
+    description: str = Field(min_length=1, max_length=1000)
+    price: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def validate_description(self):
+        self.description = self.description.strip()
+        if not self.description:
+            raise ValueError("description은 비어 있을 수 없습니다.")
+        return self
+
+
+class TableTextPurchaseUpdate(BaseModel):
+    description: Optional[str] = Field(default=None, min_length=1, max_length=1000)
+    price: Optional[int] = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def validate_update(self):
+        if self.description is None and self.price is None:
+            raise ValueError("description 또는 price 중 하나는 필요합니다.")
+        if self.description is not None:
+            self.description = self.description.strip()
+            if not self.description:
+                raise ValueError("description은 비어 있을 수 없습니다.")
+        return self
+
+
+class TableTextPurchaseResponse(BaseModel):
+    id: int
+    table_id: str
+    description: str
+    price: int
+    created_by_id: Optional[str] = None
+    created_by_name: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
 class PurchaseBatchItem(BaseModel):
     item_id: Optional[int] = None
     set_menu_id: Optional[int] = None
@@ -627,6 +669,20 @@ class TableHistoryPurchaseCreate(TableHistoryPurchaseBase):
 
 class TableHistoryPurchaseResponse(TableHistoryPurchaseBase):
     id: int
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class TableTextPurchaseHistoryResponse(BaseModel):
+    id: int
+    history_id: int
+    description: str
+    price: int
+    created_by_id: Optional[str] = None
+    created_by_name: Optional[str] = None
+    purchased_at: datetime
     created_at: datetime
 
     class Config:
