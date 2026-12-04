@@ -339,6 +339,7 @@ class Reservation(Base):
     fixed_at = Column(DateTime(timezone=True), nullable=True)
     arrival_at = Column(DateTime(timezone=True), nullable=True)
     fixed_by = Column(String, nullable=True)
+    slip_user_id = Column(String, nullable=True, index=True)  # SLIP 손님 입찰이면 SLIP 사용자 id
 
     table = relationship("TableMaster", back_populates="reservations")
 

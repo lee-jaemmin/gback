@@ -3,6 +3,7 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Header,
     HTTPException,
     UploadFile,
     WebSocket,
@@ -28,6 +29,8 @@ from zoneinfo import ZoneInfo
 import uuid
 import solapi_alimtalk
 import os
+import hmac
+import re
 
 APP_ENV = os.getenv("APP_ENV", "local")
 
@@ -1723,7 +1726,7 @@ def _register_reservation_and_broadcast( # 예약 등록 공통 처리 함수
         reservation,
     )
 
-    if outbid_reservation is not None:
+    if outbid_reservation is not None and not outbid_reservation.slip_user_id:
         db_company = crud.get_company(db, db_table.company_id)
         background_tasks.add_task(
             solapi_alimtalk.send_alimtalk,
@@ -2020,7 +2023,7 @@ async def update_reservation(
                 "reservation_deleted",
             )
 
-    if just_fixed and reservation_user is not None:
+    if just_fixed and reservation_user is not None and not updated_reservation.slip_user_id:
         db_company = crud.get_company(db, db_table.company_id)
         if reservation_user.phonenumber is None:
             print("알림톡 번호 없음.")
@@ -2035,7 +2038,7 @@ async def update_reservation(
                     "#{테이블이름}": db_table.tablename,
                 },
             )
-    if outbid_reservation is not None:
+    if outbid_reservation is not None and not outbid_reservation.slip_user_id:
         db_company = crud.get_company(db, db_table.company_id)
         background_tasks.add_task(
             solapi_alimtalk.send_alimtalk,
@@ -2332,7 +2335,7 @@ async def customer_update_reservation(
         db_reservation,
     )
 
-    if outbid_reservation is not None:
+    if outbid_reservation is not None and not outbid_reservation.slip_user_id:
         db_company = crud.get_company(db, db_to_table.company_id)
         background_tasks.add_task(
             solapi_alimtalk.send_alimtalk,
@@ -2342,6 +2345,301 @@ async def customer_update_reservation(
             {"#{매장명}": db_company.name, "#{테이블이름}": db_to_table.tablename},
         )
     return db_reservation
+
+
+# =====================
+# SLIP BRIDGE API
+# SLIP Edge Function(tablebid-bridge)만 호출한다. 손님 로그인은 SLIP이 확인하고,
+# 여기서는 서버 간 비밀키와 SLIP 사용자 id만 믿는다. 비밀키가 없으면 전부 막힌다.
+# =====================
+SLIP_USER_ID_PATTERN = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def verify_slip_bridge(
+    x_slip_bridge_secret: Optional[str] = Header(default=None),
+) -> None:
+    secret = os.getenv("SLIP_BRIDGE_SECRET")
+    if not secret:
+        raise HTTPException(status_code=503, detail="SLIP bridge disabled")
+    if not x_slip_bridge_secret or not hmac.compare_digest(
+        x_slip_bridge_secret.encode(), secret.encode()
+    ):
+        raise HTTPException(status_code=401, detail="Invalid bridge secret")
+
+
+def get_slip_user_id(
+    _: None = Depends(verify_slip_bridge),
+    x_slip_user_id: Optional[str] = Header(default=None),
+) -> str:
+    if not x_slip_user_id or not SLIP_USER_ID_PATTERN.match(x_slip_user_id):
+        raise HTTPException(status_code=400, detail="Invalid SLIP user id")
+    return x_slip_user_id.lower()
+
+
+def to_slip_server_phone(value: str) -> str:
+    # Flutter toReservationServerPhone과 같은 저장 형식(+82…). 해외 번호는 + 숫자 그대로.
+    digits = re.sub(r"\D", "", value)
+    if re.fullmatch(r"8210\d{8}", digits):
+        return f"+{digits}"
+    if re.fullmatch(r"010\d{8}", digits):
+        return f"+82{digits[1:]}"
+    if value.strip().startswith("+") and 8 <= len(digits) <= 15:
+        return f"+{digits}"
+    raise HTTPException(status_code=400, detail="Invalid phone number")
+
+
+SLIP_ERROR_STATUS = {
+    "TABLE NOT FOUND": (404, "Table not found"),
+    "RESERVATION NOT FOUND": (404, "Reservation not found"),
+    "BID NOT AVAILABLE": (409, "Bid not available"),
+    "BID CLOSED": (409, "Bid closed"),
+    "PRICE TOO LOW": (409, "Price too low"),
+    "TOO MANY RESERVATIONS": (409, "Too many reservations"),
+    "RESERVATION ALREADY EXISTS": (409, "Reservation already exists"),
+    "CHANGE LOCKED": (409, "Reservation can't be modified"),
+    "ALREADY FIXED": (409, "Reservation already fixed"),
+}
+
+
+def raise_slip_error(result):
+    if isinstance(result, str):
+        status_code, detail = SLIP_ERROR_STATUS.get(result, (400, result))
+        raise HTTPException(status_code=status_code, detail=detail)
+
+
+def add_slip_table_websocket_tasks(
+    background_tasks: BackgroundTasks,
+    db_table: models.TableMaster,
+):
+    payload = schemas.TableResponse.model_validate(db_table).model_dump(mode="json")
+    customer_payload = schemas.CustomerTableResponse.model_validate(db_table).model_dump(
+        mode="json"
+    )
+    background_tasks.add_task(
+        manager.broadcast,
+        db_table.company_id,
+        {"type": "table_updated", "payload": payload},
+    )
+    background_tasks.add_task(
+        manager.broadcast,
+        f"customer:{db_table.company_id}",
+        {"type": "table_updated", "payload": customer_payload},
+    )
+
+
+def add_outbid_alimtalk_task(
+    background_tasks: BackgroundTasks,
+    db: Session,
+    outbid_reservation: Optional[models.Reservation],
+    db_table: models.TableMaster,
+):
+    # SLIP 입찰은 번호가 인증되지 않았으므로 알림톡을 보내지 않는다.
+    if outbid_reservation is None or outbid_reservation.slip_user_id:
+        return
+    db_company = crud.get_company(db, db_table.company_id)
+    background_tasks.add_task(
+        solapi_alimtalk.send_alimtalk,
+        outbid_reservation.customer_phone,
+        "KA01TP261030063106160YcMUXm3SyIL",
+        "KA01PF260917045443138PqRAzw6E07o",
+        {"#{매장명}": db_company.name, "#{테이블이름}": db_table.tablename},
+    )
+
+
+@app.get(
+    "/slip/companies/{company_id}/board",
+    response_model=schemas.SlipBoardResponse,
+)
+def slip_read_board(
+    company_id: str,
+    _: None = Depends(verify_slip_bridge),
+    db: Session = Depends(get_db),
+):
+    db_company = crud.get_company(db, company_id)
+    if db_company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+
+    db_tables = crud.get_tables_by_company(db, company_id)
+    counts = crud.get_reservation_counts_by_company(db, company_id)
+    tables = [
+        schemas.SlipBoardTable(
+            id=table.id,
+            tablename=table.tablename,
+            section=table.section,
+            least_bid_price=table.least_bid_price,
+            offer_products=table.offer_products,
+            bid_available=bool(table.bid_available),
+            is_fixed=bool(table.is_reserved),
+            bid_count=counts.get(table.id, 0),
+            bid_end_at=table.bid_end_at,
+        )
+        for table in db_tables
+    ]
+    end_times = [table.bid_end_at for table in db_tables if table.bid_end_at is not None]
+
+    floor_image_url = None
+    if db_company.floor_image_path:
+        try:
+            floor_image_url = get_company_floor_image_url(company_id, db)["url"]
+        except HTTPException:
+            floor_image_url = None
+
+    return schemas.SlipBoardResponse(
+        company_id=db_company.id,
+        company_name=db_company.name,
+        sections=list(db_company.sections or []),
+        tables=tables,
+        bid_end_at=max(end_times) if end_times else None,
+        floor_image_url=floor_image_url,
+    )
+
+
+@app.get("/slip/mybids", response_model=list[schemas.SlipMyBidResponse])
+def slip_read_my_bids(
+    slip_user_id: str = Depends(get_slip_user_id),
+    db: Session = Depends(get_db),
+):
+    my_reservations = crud.get_slip_reservations(db, slip_user_id)
+    result = []
+    for reservation in my_reservations:
+        reservations_by_table = crud.get_reservations_by_table(db, reservation.table_id)
+        # /mybids와 같은 순위 기준
+        reservations_by_table.sort(
+            key=lambda bid: (-(bid.bid_price or 0), bid.created_at, bid.id)
+        )
+        rank = next(
+            index
+            for index, r in enumerate(reservations_by_table, start=1)
+            if r.id == reservation.id
+        )
+        result.append(
+            schemas.SlipMyBidResponse(
+                id=reservation.id,
+                table_id=reservation.table_id,
+                table_name=reservation.table.tablename,
+                company_id=reservation.table.company_id,
+                company_name=reservation.table.company.name,
+                bid_price=reservation.bid_price,
+                reservation_time=reservation.reservation_time,
+                customer_name=reservation.customer_name,
+                customer_phone=reservation.customer_phone,
+                created_at=reservation.created_at,
+                is_fixed=reservation.is_fixed,
+                rank=rank,
+                bid_end_at=reservation.table.bid_end_at,
+            )
+        )
+    return result
+
+
+@app.post(
+    "/slip/tables/{table_id}/bids",
+    response_model=schemas.ReservationResponse,
+)
+async def slip_register_bid(
+    table_id: str,
+    bid: schemas.SlipBidCreate,
+    background_tasks: BackgroundTasks,
+    slip_user_id: str = Depends(get_slip_user_id),
+    db: Session = Depends(get_db),
+):
+    result = crud.register_slip_reservation(
+        db,
+        table_id,
+        bid.company_id,
+        slip_user_id,
+        bid.bid_price,
+        bid.reservation_time,
+        bid.customer_name.strip(),
+        to_slip_server_phone(bid.customer_phone),
+    )
+    raise_slip_error(result)
+    reservation, outbid_reservation = result
+
+    db_table = crud.get_table(db, table_id)
+    add_slip_table_websocket_tasks(background_tasks, db_table)
+    add_reservation_websocket_tasks(background_tasks, db_table.company_id, reservation)
+    add_outbid_alimtalk_task(background_tasks, db, outbid_reservation, db_table)
+    return reservation
+
+
+@app.patch(
+    "/slip/bids/{reservation_id}",
+    response_model=schemas.ReservationResponse,
+)
+async def slip_update_bid(
+    reservation_id: int,
+    bid_update: schemas.SlipBidUpdate,
+    background_tasks: BackgroundTasks,
+    slip_user_id: str = Depends(get_slip_user_id),
+    db: Session = Depends(get_db),
+):
+    result = crud.update_slip_reservation(
+        db,
+        reservation_id,
+        slip_user_id,
+        bid_update.bid_price,
+        bid_update.reservation_time,
+    )
+    raise_slip_error(result)
+    reservation, db_table, outbid_reservation = result
+
+    db.refresh(db_table)
+    add_slip_table_websocket_tasks(background_tasks, db_table)
+    add_reservation_websocket_tasks(background_tasks, db_table.company_id, reservation)
+    add_outbid_alimtalk_task(background_tasks, db, outbid_reservation, db_table)
+    return reservation
+
+
+@app.delete("/slip/bids/{reservation_id}")
+async def slip_delete_bid(
+    reservation_id: int,
+    background_tasks: BackgroundTasks,
+    slip_user_id: str = Depends(get_slip_user_id),
+    db: Session = Depends(get_db),
+):
+    db_reservation = crud.get_reservation(db, reservation_id)
+    if db_reservation is None or db_reservation.slip_user_id != slip_user_id:
+        raise HTTPException(status_code=404, detail="Reservation not found")
+    company_id = db_reservation.table.company_id
+    deleted_staff_payload = schemas.ReservationResponse.model_validate(
+        db_reservation
+    ).model_dump(mode="json")
+    deleted_customer_payload = schemas.CustomerReservationResponse.model_validate(
+        db_reservation
+    ).model_dump(mode="json")
+
+    result = crud.delete_slip_reservation(db, reservation_id, slip_user_id)
+    raise_slip_error(result)
+    table, was_fixed = result
+
+    add_slip_table_websocket_tasks(background_tasks, table)
+    add_reservation_payload_websocket_tasks(
+        background_tasks,
+        company_id,
+        deleted_staff_payload,
+        deleted_customer_payload,
+        "reservation_deleted",
+    )
+    # 확정 예약 취소는 기존 DELETE /reservations/{id}와 같이 업장에 알린다.
+    if was_fixed:
+        db_notification = models.Notification(
+            company_id=company_id,
+            title="확정 예약 취소",
+            body=f"{table.tablename} 테이블의 확정 예약이 취소되었습니다.",
+            type="reservation_cancelled",
+        )
+        db.add(db_notification)
+        db.commit()
+        background_tasks.add_task(
+            send_reservation_cancelled_push,
+            company_id,
+            table.id,
+            table.tablename,
+        )
+    return {"message": "Reservation deleted successfully"}
 
 
 # =====================

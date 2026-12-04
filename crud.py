@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import and_, func
 from models import (
     Company,
     User,
@@ -1567,10 +1568,19 @@ def delete_fixed_users_reservations(
 ):
     changed_tables = []
     changed_table_ids = set()
+    # SLIP 입찰은 전화번호가 인증되지 않았으므로 SLIP 사용자 id로 같은 손님을 찾는다.
+    same_customer = (
+        Reservation.slip_user_id == reservation.slip_user_id
+        if reservation.slip_user_id
+        else and_(
+            Reservation.customer_phone == reservation.customer_phone,
+            Reservation.slip_user_id.is_(None),
+        )
+    )
     reservations_left = (
         db.query(Reservation)
         .filter(
-            Reservation.customer_phone == reservation.customer_phone,
+            same_customer,
             Reservation.id != reservation.id,
         )
         .all()
@@ -1678,6 +1688,208 @@ def delete_reservation(
         db_table.reserved_at = None
     db.commit()
     return db_table  # 최신화된 테이블 정보 보냄. 그래야 웹소켓에 씀
+
+
+# ========================
+# SLIP 손님 입찰 (서버 간 호출 전용). 손님 식별은 slip_user_id.
+# ========================
+SLIP_MAX_BIDS = 3
+SLIP_CHANGE_LOCK = timedelta(hours=2)  # 도착 2시간 전부터 수정·취소 불가
+
+
+def _as_utc(value: datetime) -> datetime:
+    # 시간대 없는 값(SQLite 등)은 UTC로 본다.
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def _slip_bid_closed(db_table: TableMaster) -> bool:
+    return (
+        db_table.bid_end_at is not None
+        and datetime.now(UTC) >= _as_utc(db_table.bid_end_at)
+    )
+
+
+def _slip_change_locked(db_reservation: Reservation) -> bool:
+    return (
+        db_reservation.reservation_time is not None
+        and _as_utc(db_reservation.reservation_time)
+        <= datetime.now(UTC) + SLIP_CHANGE_LOCK
+    )
+
+
+def _slip_top_reservation(db: Session, table_id: str, exclude_id: Optional[int] = None):
+    query = db.query(Reservation).filter(Reservation.table_id == table_id)
+    if exclude_id is not None:
+        query = query.filter(Reservation.id != exclude_id)
+    return query.order_by(
+        Reservation.bid_price.desc().nulls_last(),
+        Reservation.id.asc(),
+    ).first()
+
+
+def get_reservation_counts_by_company(db: Session, company_id: str) -> dict:
+    rows = (
+        db.query(Reservation.table_id, func.count(Reservation.id))
+        .join(TableMaster, TableMaster.id == Reservation.table_id)
+        .filter(TableMaster.company_id == company_id)
+        .group_by(Reservation.table_id)
+        .all()
+    )
+    return {table_id: count for table_id, count in rows}
+
+
+def get_slip_reservations(db: Session, slip_user_id: str):
+    return (
+        db.query(Reservation)
+        .filter(Reservation.slip_user_id == slip_user_id)
+        .order_by(Reservation.created_at.asc())
+        .all()
+    )
+
+
+def register_slip_reservation(
+    db: Session,
+    table_id: str,
+    company_id: str,
+    slip_user_id: str,
+    bid_price: int,
+    reservation_time: datetime,
+    customer_name: str,
+    customer_phone: str,
+):
+    db_table = (
+        db.query(TableMaster)
+        .filter(TableMaster.id == table_id)
+        .with_for_update()
+        .first()
+    )  # 잠금 필요
+    if db_table is None or db_table.company_id != company_id:
+        return "TABLE NOT FOUND"
+    if not db_table.bid_available or db_table.is_reserved:
+        return "BID NOT AVAILABLE"
+    if _slip_bid_closed(db_table):
+        return "BID CLOSED"
+    if bid_price < (db_table.least_bid_price or 0):
+        return "PRICE TOO LOW"
+
+    count = (
+        db.query(Reservation)
+        .filter(Reservation.slip_user_id == slip_user_id)
+        .count()
+    )
+    if count >= SLIP_MAX_BIDS:
+        return "TOO MANY RESERVATIONS"
+    existed_reservation = (
+        db.query(Reservation)
+        .filter(
+            Reservation.slip_user_id == slip_user_id,
+            Reservation.table_id == db_table.id,
+        )
+        .first()
+    )
+    if existed_reservation is not None:
+        return "RESERVATION ALREADY EXISTS"
+
+    top_reservation = _slip_top_reservation(db, db_table.id)
+
+    db_table.reserved_at = reservation_time
+    db_reservation = Reservation(
+        table_id=table_id,
+        reservation_time=reservation_time,
+        customer_name=customer_name,
+        customer_phone=customer_phone,
+        bid_price=bid_price,
+        is_fixed=False,
+        slip_user_id=slip_user_id,
+    )
+    db_table.has_reservations = True
+    db.add(db_reservation)
+    db.flush()
+
+    outbid_reservation = None  # 구 1등
+    if top_reservation is not None and bid_price > (top_reservation.bid_price or 0):
+        outbid_reservation = top_reservation
+
+    db.commit()
+    db.refresh(db_reservation)
+    return db_reservation, outbid_reservation
+
+
+def update_slip_reservation(
+    db: Session,
+    reservation_id: int,
+    slip_user_id: str,
+    bid_price: Optional[int],
+    reservation_time: Optional[datetime],
+):
+    db_reservation = get_reservation(db, reservation_id)
+    if db_reservation is None or db_reservation.slip_user_id != slip_user_id:
+        return "RESERVATION NOT FOUND"
+    db_table = (
+        db.query(TableMaster)
+        .filter(TableMaster.id == db_reservation.table_id)
+        .with_for_update()
+        .first()
+    )
+    db.refresh(db_reservation)
+    if db_table is None:
+        return "TABLE NOT FOUND"
+    if _slip_change_locked(db_reservation):
+        return "CHANGE LOCKED"
+
+    outbid_reservation = None
+    if bid_price is not None and bid_price != db_reservation.bid_price:
+        if db_reservation.is_fixed:
+            return "ALREADY FIXED"
+        if _slip_bid_closed(db_table):
+            return "BID CLOSED"
+        if bid_price < (db_table.least_bid_price or 0):
+            return "PRICE TOO LOW"
+        top_reservation = _slip_top_reservation(db, db_table.id, db_reservation.id)
+        if (
+            top_reservation is not None
+            and bid_price > (db_reservation.bid_price or 0)
+            and bid_price > (top_reservation.bid_price or 0)
+        ):
+            outbid_reservation = top_reservation
+        db_reservation.bid_price = bid_price
+
+    if reservation_time is not None:
+        db_reservation.reservation_time = reservation_time
+
+    db.commit()
+    db.refresh(db_reservation)
+    return db_reservation, db_table, outbid_reservation
+
+
+def delete_slip_reservation(db: Session, reservation_id: int, slip_user_id: str):
+    db_reservation = get_reservation(db, reservation_id)
+    if db_reservation is None or db_reservation.slip_user_id != slip_user_id:
+        return "RESERVATION NOT FOUND"
+    db_table = get_table(db, db_reservation.table_id)
+    if db_table is None:
+        return "TABLE NOT FOUND"
+    if _slip_change_locked(db_reservation):
+        return "CHANGE LOCKED"
+
+    was_fixed = db_reservation.is_fixed
+    # 아래는 delete_reservation과 같은 처리
+    bid_history = db.query(BidHistory).filter(BidHistory.reservation_id == db_reservation.id).first()
+    if bid_history is not None:
+        db.delete(bid_history)
+        db_table.from_bid = False
+        db_table.base_price = 0
+        db_table.total_price = 0
+
+    db.delete(db_reservation)
+    db.flush()
+    db_left_reservations = get_reservations_by_table(db, db_table.id)
+    db_table.is_reserved = any(r.is_fixed for r in db_left_reservations)
+    if not db_left_reservations:
+        db_table.has_reservations = False
+        db_table.reserved_at = None
+    db.commit()
+    return db_table, was_fixed
 
 
 # ========================

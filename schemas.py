@@ -577,6 +577,55 @@ class MyBidResponse(BaseModel):
         from_attributes = True
 
 # =========================
+# SLIP BRIDGE (서버 간 호출 전용)
+# =========================
+
+class SlipBidCreate(BaseModel):
+    company_id: str
+    bid_price: int = Field(ge=0)
+    reservation_time: datetime
+    customer_name: str = Field(min_length=1, max_length=40)
+    customer_phone: str = Field(min_length=8, max_length=20)
+
+class SlipBidUpdate(BaseModel):
+    bid_price: Optional[int] = Field(default=None, ge=0)
+    reservation_time: Optional[datetime] = None
+
+class SlipBoardTable(BaseModel):
+    id: str
+    tablename: str
+    section: str
+    least_bid_price: Optional[int] = None
+    offer_products: Optional[str] = None
+    bid_available: bool
+    is_fixed: bool
+    bid_count: int
+    bid_end_at: Optional[datetime] = None
+
+class SlipBoardResponse(BaseModel):
+    company_id: str
+    company_name: str
+    sections: list[str]
+    tables: list[SlipBoardTable]
+    bid_end_at: Optional[datetime] = None
+    floor_image_url: Optional[str] = None
+
+class SlipMyBidResponse(BaseModel):
+    id: int
+    table_id: str
+    table_name: str
+    company_id: str
+    company_name: str
+    bid_price: Optional[int] = None
+    reservation_time: Optional[datetime] = None
+    customer_name: str
+    customer_phone: str
+    created_at: datetime
+    is_fixed: bool
+    rank: int
+    bid_end_at: Optional[datetime] = None
+
+# =========================
 # RESERVATIONPURCHASE
 # =========================
 
