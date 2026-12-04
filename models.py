@@ -76,6 +76,7 @@ class User(Base):
     )
 
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+    last_login_at = Column(DateTime(timezone=True), nullable=True)
     company_id = Column(String, ForeignKey("companies.id"), nullable=True)
 
     phonenumber = Column(String, nullable=True)

@@ -86,6 +86,7 @@ class UserUpdate(BaseModel):
 class UserResponse(UserBase):
     id: str
     company_id: Optional[str] = None
+    last_login_at: Optional[datetime] = None
     role: Optional[Literal["customer", "user", "admin", "owner"]] = None
     created_at: datetime
     phone_verified: bool

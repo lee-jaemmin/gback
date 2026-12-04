@@ -20,6 +20,7 @@ from models import (
     SetMenu,
     SetMenuItem,
     BidHistory,
+    utc_now,
 )
 from schemas import (
     CompanyCreate,
@@ -447,6 +448,7 @@ def update_user(db: Session, user_id: str, user_update: UserUpdate):
     update_data = user_update.model_dump(exclude_unset=True)
     for key, value in update_data.items():
         setattr(db_user, key, value)
+    db_user.last_login_at = utc_now()
 
     db.commit()
     db.refresh(db_user)
@@ -969,7 +971,7 @@ def create_text_purchase(
     db_purchase = TableTextPurchase(
         table_id=db_table.id,
         description=purchase.description,
-        price=purchase.price,
+        price=0 if db_table.from_bid else purchase.price,
         created_by_id=user.id,
         created_by_name=user.username,
     )
@@ -1009,11 +1011,12 @@ def update_text_purchase(
 
     if purchase_update.description is not None:
         db_purchase.description = purchase_update.description
-    if purchase_update.price is not None:
+    if purchase_update.price is not None and not db_table.from_bid:
         db_purchase.price = purchase_update.price
 
     db.flush()
-    recalculate_table_total_price(db, db_table.id)
+    if not db_table.from_bid:
+        recalculate_table_total_price(db, db_table.id)
     db_table.purchase_summary = build_purchase_summary(db, db_table.id)
     db.commit()
     db.refresh(db_purchase)
@@ -1043,7 +1046,8 @@ def delete_text_purchase(db: Session, purchase_id: int):
 
     db.delete(db_purchase)
     db.flush()
-    recalculate_table_total_price(db, db_table.id)
+    if not db_table.from_bid:
+        recalculate_table_total_price(db, db_table.id)
     db_table.purchase_summary = build_purchase_summary(db, db_table.id)
     db.commit()
     db.refresh(db_table)
