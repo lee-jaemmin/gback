@@ -21,6 +21,9 @@ from models import (
     SetMenu,
     SetMenuItem,
     BidHistory,
+    ChatRoom,
+    ChatRoomMember,
+    ChatMessage,
     utc_now,
 )
 from schemas import (
@@ -190,6 +193,8 @@ def create_company(db: Session, company: CompanyCreate, user: User):
     create_tables_for_company(db, db_company.id)
     user.role = "owner"
     user.company_id = db_company.id
+    remove_user_chat_memberships(db, user.id)
+    add_user_to_default_chat_room(db, db_company.id, user.id)
 
     for category in default_categories:
         db_category = ItemCategory(
@@ -356,6 +361,8 @@ def join_company_with_code(db: Session, request: JoinCompanyWithCode, user: User
 
     user.company_id = db_company.id
     user.role = "user"
+    remove_user_chat_memberships(db, user.id, keep_company_id=db_company.id)
+    add_user_to_default_chat_room(db, db_company.id, user.id)
 
     db.commit()
     db.refresh(user)
@@ -2752,3 +2759,379 @@ def get_set_menu_items_by_set_menu(db: Session, set_menu_id: int):
         .all()
     )
     return ", ".join(f"{item_name} {quantity}" for item_name, quantity in rows)
+
+
+# ========================
+# CHAT
+# ========================
+
+DEFAULT_CHAT_ROOM_NAME = "전체"
+
+
+class ChatError(Exception):
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+def get_default_chat_room(db: Session, company_id: str):
+    return (
+        db.query(ChatRoom)
+        .filter(ChatRoom.company_id == company_id, ChatRoom.is_default.is_(True))
+        .first()
+    )
+
+
+def add_user_to_default_chat_room(db: Session, company_id: str, user_id: str):
+    # 커밋은 호출한 쪽(매장 생성/입사)의 트랜잭션에서 한다.
+    db_room = get_default_chat_room(db, company_id)
+    if db_room is None:
+        db_room = ChatRoom(
+            company_id=company_id,
+            name=DEFAULT_CHAT_ROOM_NAME,
+            is_default=True,
+            created_by=user_id,
+        )
+        db.add(db_room)
+        db.flush()
+
+    exists = (
+        db.query(ChatRoomMember)
+        .filter(ChatRoomMember.room_id == db_room.id, ChatRoomMember.user_id == user_id)
+        .first()
+    )
+    if exists is None:
+        db.add(ChatRoomMember(room_id=db_room.id, user_id=user_id))
+    return db_room
+
+
+def remove_user_chat_memberships(
+    db: Session, user_id: str, keep_company_id: Optional[str] = None
+):
+    # 커밋은 호출한 쪽에서 한다.
+    room_ids = db.query(ChatRoom.id)
+    if keep_company_id is not None:
+        room_ids = room_ids.filter(ChatRoom.company_id != keep_company_id)
+    (
+        db.query(ChatRoomMember)
+        .filter(
+            ChatRoomMember.user_id == user_id,
+            ChatRoomMember.room_id.in_(room_ids.scalar_subquery()),
+        )
+        .delete(synchronize_session=False)
+    )
+
+
+def get_chat_room_for_member(db: Session, room_id: int, user: User):
+    db_room = db.query(ChatRoom).filter(ChatRoom.id == room_id).first()
+    if db_room is None or db_room.company_id != user.company_id:
+        raise ChatError(404, "Chat room not found")
+
+    db_member = (
+        db.query(ChatRoomMember)
+        .filter(ChatRoomMember.room_id == room_id, ChatRoomMember.user_id == user.id)
+        .first()
+    )
+    if db_member is None:
+        raise ChatError(403, "Not a member of this chat room")
+    return db_room, db_member
+
+
+def _get_company_staff(db: Session, company_id: str, user_ids: list[str]):
+    if not user_ids:
+        return []
+    return (
+        db.query(User)
+        .filter(
+            User.id.in_(user_ids),
+            User.company_id == company_id,
+            User.role.isnot(None),
+            User.role != "customer",
+        )
+        .all()
+    )
+
+
+def get_user_chat_rooms(db: Session, user: User):
+    rows = (
+        db.query(ChatRoom, ChatRoomMember.last_read_message_id)
+        .join(ChatRoomMember, ChatRoomMember.room_id == ChatRoom.id)
+        .filter(
+            ChatRoomMember.user_id == user.id,
+            ChatRoom.company_id == user.company_id,
+        )
+        .all()
+    )
+    if not rows:
+        return []
+
+    room_ids = [room.id for room, _ in rows]
+
+    member_counts = dict(
+        db.query(ChatRoomMember.room_id, func.count())
+        .filter(ChatRoomMember.room_id.in_(room_ids))
+        .group_by(ChatRoomMember.room_id)
+        .all()
+    )
+
+    unread_counts = dict(
+        db.query(ChatMessage.room_id, func.count(ChatMessage.id))
+        .join(
+            ChatRoomMember,
+            and_(
+                ChatRoomMember.room_id == ChatMessage.room_id,
+                ChatRoomMember.user_id == user.id,
+            ),
+        )
+        .filter(
+            ChatMessage.room_id.in_(room_ids),
+            ChatMessage.id > ChatRoomMember.last_read_message_id,
+            ChatMessage.deleted_at.is_(None),
+            (ChatMessage.sender_id.is_(None)) | (ChatMessage.sender_id != user.id),
+        )
+        .group_by(ChatMessage.room_id)
+        .all()
+    )
+
+    last_ids = (
+        db.query(func.max(ChatMessage.id))
+        .filter(ChatMessage.room_id.in_(room_ids))
+        .group_by(ChatMessage.room_id)
+        .scalar_subquery()
+    )
+    last_messages = {
+        message.room_id: message
+        for message in db.query(ChatMessage).filter(ChatMessage.id.in_(last_ids)).all()
+    }
+
+    result = []
+    for room, last_read_message_id in rows:
+        result.append(
+            {
+                "room": room,
+                "member_count": member_counts.get(room.id, 0),
+                "unread_count": unread_counts.get(room.id, 0),
+                "last_read_message_id": last_read_message_id,
+                "last_message": last_messages.get(room.id),
+            }
+        )
+
+    # 기본 방을 먼저, 그 다음 최근 메시지 순
+    result.sort(
+        key=lambda r: (
+            not r["room"].is_default,
+            -(r["last_message"].id if r["last_message"] else 0),
+            r["room"].id,
+        )
+    )
+    return result
+
+
+def create_chat_room(db: Session, user: User, name: str, member_ids: list[str]):
+    other_ids = sorted({uid for uid in member_ids if uid != user.id})
+    staff = _get_company_staff(db, user.company_id, other_ids)
+    if len(staff) != len(other_ids):
+        raise ChatError(403, "Some users are not in this company")
+
+    db_room = ChatRoom(
+        company_id=user.company_id,
+        name=name.strip(),
+        is_default=False,
+        created_by=user.id,
+    )
+    db.add(db_room)
+    db.flush()
+
+    for uid in [user.id, *other_ids]:
+        db.add(ChatRoomMember(room_id=db_room.id, user_id=uid))
+
+    db.commit()
+    db.refresh(db_room)
+    return db_room, [user.id, *other_ids]
+
+
+def rename_chat_room(db: Session, room_id: int, user: User, name: str):
+    db_room, _ = get_chat_room_for_member(db, room_id, user)
+    db_room.name = name.strip()
+    db.commit()
+    db.refresh(db_room)
+    return db_room
+
+
+def get_chat_room_members(db: Session, room_id: int, user: User):
+    get_chat_room_for_member(db, room_id, user)
+    return (
+        db.query(ChatRoomMember, User)
+        .join(User, User.id == ChatRoomMember.user_id)
+        .filter(ChatRoomMember.room_id == room_id)
+        .order_by(ChatRoomMember.joined_at)
+        .all()
+    )
+
+
+def add_chat_room_members(db: Session, room_id: int, user: User, user_ids: list[str]):
+    db_room, _ = get_chat_room_for_member(db, room_id, user)
+    target_ids = sorted(set(user_ids))
+
+    staff = _get_company_staff(db, user.company_id, target_ids)
+    if len(staff) != len(target_ids):
+        raise ChatError(403, "Some users are not in this company")
+
+    existing = (
+        db.query(User.username)
+        .join(ChatRoomMember, ChatRoomMember.user_id == User.id)
+        .filter(ChatRoomMember.room_id == room_id, User.id.in_(target_ids))
+        .all()
+    )
+    if existing:
+        names = ", ".join(name for (name,) in existing)
+        raise ChatError(409, f"Already a member: {names}")
+
+    for uid in target_ids:
+        db.add(ChatRoomMember(room_id=room_id, user_id=uid))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise ChatError(409, "Already a member")
+    return db_room, target_ids
+
+
+def leave_chat_room(db: Session, room_id: int, user: User):
+    db_room, db_member = get_chat_room_for_member(db, room_id, user)
+    if db_room.is_default:
+        raise ChatError(400, "Cannot leave the default chat room")
+    db.delete(db_member)
+    db.commit()
+    return db_room
+
+
+def get_chat_messages(
+    db: Session,
+    room_id: int,
+    user: User,
+    before_id: Optional[int] = None,
+    after_id: Optional[int] = None,
+    limit: int = 50,
+):
+    get_chat_room_for_member(db, room_id, user)
+    query = db.query(ChatMessage).filter(ChatMessage.room_id == room_id)
+
+    if after_id is not None:
+        # 재연결/신호 수신 시 누락분: 오래된 것부터
+        return (
+            query.filter(ChatMessage.id > after_id)
+            .order_by(ChatMessage.id.asc())
+            .limit(limit)
+            .all()
+        )
+
+    if before_id is not None:
+        query = query.filter(ChatMessage.id < before_id)
+    rows = query.order_by(ChatMessage.id.desc()).limit(limit).all()
+    rows.reverse()
+    return rows
+
+
+def _find_message_by_client_id(db: Session, user_id: str, client_msg_id: Optional[str]):
+    if not client_msg_id:
+        return None
+    return (
+        db.query(ChatMessage)
+        .filter(
+            ChatMessage.sender_id == user_id,
+            ChatMessage.client_msg_id == client_msg_id,
+        )
+        .first()
+    )
+
+
+def create_chat_message(
+    db: Session,
+    room_id: int,
+    user: User,
+    message_type: str,
+    body: Optional[str] = None,
+    client_msg_id: Optional[str] = None,
+    file_path: Optional[str] = None,
+    file_name: Optional[str] = None,
+    file_size: Optional[int] = None,
+    content_type: Optional[str] = None,
+):
+    """(message, created) 반환. 같은 client_msg_id로 재전송하면 기존 메시지를 돌려준다."""
+    db_room, _ = get_chat_room_for_member(db, room_id, user)
+
+    duplicate = _find_message_by_client_id(db, user.id, client_msg_id)
+    if duplicate is not None:
+        if duplicate.room_id != db_room.id:
+            raise ChatError(409, "Duplicate client_msg_id")
+        return duplicate, False
+
+    db_message = ChatMessage(
+        room_id=db_room.id,
+        sender_id=user.id,
+        sender_name=(user.username or "")[:50],
+        message_type=message_type,
+        body=body,
+        client_msg_id=client_msg_id,
+        file_path=file_path,
+        file_name=file_name,
+        file_size=file_size,
+        content_type=content_type,
+    )
+    db.add(db_message)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        duplicate = _find_message_by_client_id(db, user.id, client_msg_id)
+        if duplicate is not None and duplicate.room_id == db_room.id:
+            return duplicate, False
+        raise
+    db.refresh(db_message)
+    return db_message, True
+
+
+def delete_chat_message(db: Session, message_id: int, user: User):
+    """삭제된 메시지와 지울 Storage 경로를 반환한다."""
+    db_message = db.query(ChatMessage).filter(ChatMessage.id == message_id).first()
+    if db_message is None:
+        raise ChatError(404, "Message not found")
+
+    db_room, _ = get_chat_room_for_member(db, db_message.room_id, user)
+    if db_message.sender_id != user.id and user.role not in {"owner", "admin"}:
+        raise ChatError(403, "Permission denied")
+    if db_message.deleted_at is not None:
+        return db_message, None
+
+    file_path = db_message.file_path
+    db_message.deleted_at = utc_now()
+    db_message.body = None
+    db_message.file_path = None
+    db.commit()
+    db.refresh(db_message)
+    return db_message, file_path
+
+
+def update_chat_read_state(db: Session, room_id: int, user: User, last_read_message_id: int):
+    _, db_member = get_chat_room_for_member(db, room_id, user)
+    if last_read_message_id > db_member.last_read_message_id:
+        db_member.last_read_message_id = last_read_message_id
+        db.commit()
+        db.refresh(db_member)
+    return db_member
+
+
+def get_chat_push_targets(db: Session, room_id: int, sender_id: str):
+    return (
+        db.query(User.id, User.fcmtoken)
+        .join(ChatRoomMember, ChatRoomMember.user_id == User.id)
+        .filter(
+            ChatRoomMember.room_id == room_id,
+            User.id != sender_id,
+            User.fcmtoken.isnot(None),
+            User.is_push_on.isnot(False),
+        )
+        .all()
+    )

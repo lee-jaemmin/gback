@@ -2,6 +2,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     Integer,
+    BigInteger,
     String,
     Boolean,
     Numeric,
@@ -495,4 +496,45 @@ class BidHistory(Base):
     min_price = Column(Integer, nullable=False)
     bid_price = Column(Integer, nullable=False)
     extra_income = Column(Integer, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class ChatRoom(Base):
+    __tablename__ = "chat_rooms"
+    id = Column(BigInteger, primary_key=True, index=True, autoincrement=True)
+    company_id = Column(String, ForeignKey("companies.id"), nullable=False, index=True)
+    name = Column(String(50), nullable=False)
+    is_default = Column(Boolean, default=False, nullable=False)
+    created_by = Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class ChatRoomMember(Base):
+    __tablename__ = "chat_room_members"
+    room_id = Column(
+        BigInteger, ForeignKey("chat_rooms.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id = Column(
+        String, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    last_read_message_id = Column(BigInteger, default=0, nullable=False)
+    joined_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    id = Column(BigInteger, primary_key=True, index=True, autoincrement=True)
+    room_id = Column(
+        BigInteger, ForeignKey("chat_rooms.id", ondelete="CASCADE"), nullable=False
+    )
+    sender_id = Column(String, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    sender_name = Column(String(50), nullable=False)
+    message_type = Column(String(10), default="text", nullable=False)
+    body = Column(Text, nullable=True)
+    file_path = Column(String, nullable=True)
+    file_name = Column(String(255), nullable=True)
+    file_size = Column(Integer, nullable=True)
+    content_type = Column(String(100), nullable=True)
+    client_msg_id = Column(String(64), nullable=True)
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)

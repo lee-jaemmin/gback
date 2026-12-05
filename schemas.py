@@ -883,3 +883,65 @@ class MenuCacheResponse(BaseModel):
     items: list[ItemCache]
     set_menus: list[SetMenuCache]
     set_menu_items: list[SetMenuItemCache]
+
+
+# =========================
+# CHAT
+# =========================
+
+class ChatRoomCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    member_ids: List[str] = []
+
+
+class ChatRoomUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+
+
+class ChatMembersAdd(BaseModel):
+    user_ids: List[str] = Field(min_length=1)
+
+
+class ChatMessageCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=2000)
+    client_msg_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class ChatReadUpdate(BaseModel):
+    last_read_message_id: int = Field(ge=0)
+
+
+class ChatMessageResponse(BaseModel):
+    id: int
+    room_id: int
+    sender_id: Optional[str] = None
+    sender_name: str
+    message_type: Literal["text", "file"]
+    body: Optional[str] = None
+    file_name: Optional[str] = None
+    file_size: Optional[int] = None
+    content_type: Optional[str] = None
+    file_url: Optional[str] = None
+    client_msg_id: Optional[str] = None
+    deleted: bool = False
+    created_at: datetime
+
+
+class ChatRoomResponse(BaseModel):
+    id: int
+    company_id: str
+    name: str
+    is_default: bool
+    created_by: Optional[str] = None
+    created_at: datetime
+    member_count: int
+    unread_count: int
+    last_read_message_id: int
+    last_message: Optional[ChatMessageResponse] = None
+
+
+class ChatMemberResponse(BaseModel):
+    user_id: str
+    username: str
+    role: Optional[str] = None
+    joined_at: datetime

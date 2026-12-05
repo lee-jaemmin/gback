@@ -3,6 +3,7 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Form,
     Header,
     HTTPException,
     UploadFile,
@@ -684,6 +685,7 @@ def kick_user(
     )
     if not is_same_company:
         raise HTTPException(status_code=409, detail="Not a same company")
+    crud.remove_user_chat_memberships(db, target.id)
     target.company_id = None
     target.role = None
     db.commit()
@@ -3407,3 +3409,498 @@ def update_set_menu_item(
         raise HTTPException(status_code=404, detail="Set Item not found")
 
     return result
+
+
+# =====================
+# CHAT API
+# =====================
+# 실시간: 회사 WebSocket 채널로 신호(room_id, message_id)만 보낸다.
+# 본문은 멤버만 GET /chat/rooms/{id}/messages?after_id= 로 가져간다.
+
+CHAT_FILE_MAX_BYTES = 10 * 1024 * 1024
+CHAT_FILE_SIGNED_URL_SECONDS = 60 * 60
+CHAT_FILE_TYPES = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/heic": "heic",
+    "application/pdf": "pdf",
+}
+CHAT_FILE_EXTENSION_TYPES = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "heic": "image/heic",
+    "pdf": "application/pdf",
+}
+
+
+def is_valid_chat_file_signature(content_type: str, header: bytes) -> bool:
+    if content_type == "image/heic":
+        return header[4:8] == b"ftyp"
+    if content_type == "application/pdf":
+        return header.startswith(b"%PDF")
+    return is_valid_floor_plan_signature(content_type, header)
+
+
+def get_chat_user(firebase_claims: dict, db: Session) -> models.User:
+    user_id = firebase_claims.get("uid")
+    db_user = crud.get_user(db, user_id) if user_id else None
+    if db_user is None:
+        raise HTTPException(status_code=403, detail="User not found")
+    if db_user.company_id is None or db_user.role in {None, "customer"}:
+        raise HTTPException(status_code=403, detail="Company access denied")
+    return db_user
+
+
+def raise_chat_error(error: crud.ChatError):
+    raise HTTPException(status_code=error.status_code, detail=error.detail)
+
+
+def chat_message_to_response(message: models.ChatMessage) -> dict:
+    deleted = message.deleted_at is not None
+    file_url = None
+    if not deleted and message.message_type == "file" and message.file_path:
+        try:
+            file_url = get_storage_bucket().blob(message.file_path).generate_signed_url(
+                version="v4",
+                expiration=timedelta(seconds=CHAT_FILE_SIGNED_URL_SECONDS),
+                method="GET",
+            )
+        except Exception as e:
+            print(f"Chat file URL failed message_id={message.id}: {e}")
+
+    return {
+        "id": message.id,
+        "room_id": message.room_id,
+        "sender_id": message.sender_id,
+        "sender_name": message.sender_name,
+        "message_type": message.message_type,
+        "body": None if deleted else message.body,
+        "file_name": None if deleted else message.file_name,
+        "file_size": None if deleted else message.file_size,
+        "content_type": None if deleted else message.content_type,
+        "file_url": file_url,
+        "client_msg_id": message.client_msg_id,
+        "deleted": deleted,
+        "created_at": message.created_at,
+    }
+
+
+def chat_room_to_response(row: dict) -> dict:
+    room = row["room"]
+    last_message = row["last_message"]
+    return {
+        "id": room.id,
+        "company_id": room.company_id,
+        "name": room.name,
+        "is_default": room.is_default,
+        "created_by": room.created_by,
+        "created_at": room.created_at,
+        "member_count": row["member_count"],
+        "unread_count": row["unread_count"],
+        "last_read_message_id": row["last_read_message_id"],
+        "last_message": (
+            chat_message_to_response(last_message) if last_message else None
+        ),
+    }
+
+
+def send_chat_message_pushes(
+    room_id: int,
+    room_name: str,
+    company_id: str,
+    sender_id: str,
+    message_id: int,
+    preview: str,
+):
+    db = SessionLocal()
+    try:
+        push_targets = [
+            {"user_id": user_id, "fcmtoken": token}
+            for user_id, token in crud.get_chat_push_targets(db, room_id, sender_id)
+        ]
+    finally:
+        db.close()
+
+    invalid_user_ids = []
+
+    for target in push_targets:
+        try:
+            send_push_to_token(
+                token=target["fcmtoken"],
+                title=room_name,
+                body=preview,
+                data={
+                    "type": "chat_message",
+                    "company_id": company_id,
+                    "room_id": str(room_id),
+                    "message_id": str(message_id),
+                },
+            )
+        except Exception as e:
+            print(f"채팅 푸시 발송 실패 user_id: {target['user_id']}: {e}")
+
+            if is_invalid_fcm_token_error(e):
+                invalid_user_ids.append(target["user_id"])
+
+    clear_invalid_fcm_tokens(invalid_user_ids)
+
+
+def add_chat_message_tasks(
+    background_tasks: BackgroundTasks,
+    db_room: models.ChatRoom,
+    message: models.ChatMessage,
+):
+    background_tasks.add_task(
+        manager.broadcast,
+        db_room.company_id,
+        {
+            "type": "chat_message",
+            "payload": {"room_id": db_room.id, "message_id": message.id},
+        },
+    )
+    if message.message_type == "file":
+        content = f"파일: {message.file_name or '첨부파일'}"
+    else:
+        content = message.body or ""
+    if len(content) > 100:
+        content = content[:100] + "…"
+    background_tasks.add_task(
+        send_chat_message_pushes,
+        db_room.id,
+        db_room.name,
+        db_room.company_id,
+        message.sender_id,
+        message.id,
+        f"{message.sender_name}: {content}",
+    )
+
+
+def add_chat_room_changed_task(
+    background_tasks: BackgroundTasks,
+    company_id: str,
+    room_id: int,
+):
+    background_tasks.add_task(
+        manager.broadcast,
+        company_id,
+        {"type": "chat_room_changed", "payload": {"room_id": room_id}},
+    )
+
+
+@app.get("/chat/rooms", response_model=List[schemas.ChatRoomResponse])
+def read_chat_rooms(
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    rows = crud.get_user_chat_rooms(db, db_user)
+    return [chat_room_to_response(row) for row in rows]
+
+
+@app.post("/chat/rooms", response_model=schemas.ChatRoomResponse)
+def create_chat_room(
+    room: schemas.ChatRoomCreate,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    try:
+        db_room, member_ids = crud.create_chat_room(
+            db, db_user, room.name, room.member_ids
+        )
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    add_chat_room_changed_task(background_tasks, db_room.company_id, db_room.id)
+    return chat_room_to_response(
+        {
+            "room": db_room,
+            "member_count": len(member_ids),
+            "unread_count": 0,
+            "last_read_message_id": 0,
+            "last_message": None,
+        }
+    )
+
+
+@app.patch("/chat/rooms/{room_id}")
+def rename_chat_room(
+    room_id: int,
+    room_update: schemas.ChatRoomUpdate,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    try:
+        db_room = crud.rename_chat_room(db, room_id, db_user, room_update.name)
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    add_chat_room_changed_task(background_tasks, db_room.company_id, db_room.id)
+    return {"id": db_room.id, "name": db_room.name}
+
+
+@app.get(
+    "/chat/rooms/{room_id}/members",
+    response_model=List[schemas.ChatMemberResponse],
+)
+def read_chat_room_members(
+    room_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    try:
+        rows = crud.get_chat_room_members(db, room_id, db_user)
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    return [
+        {
+            "user_id": user.id,
+            "username": user.username,
+            "role": user.role,
+            "joined_at": member.joined_at,
+        }
+        for member, user in rows
+    ]
+
+
+@app.post("/chat/rooms/{room_id}/members")
+def add_chat_room_members(
+    room_id: int,
+    request: schemas.ChatMembersAdd,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    try:
+        db_room, added_ids = crud.add_chat_room_members(
+            db, room_id, db_user, request.user_ids
+        )
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    add_chat_room_changed_task(background_tasks, db_room.company_id, db_room.id)
+    return {"room_id": db_room.id, "added_user_ids": added_ids}
+
+
+@app.delete("/chat/rooms/{room_id}/members/me")
+def leave_chat_room(
+    room_id: int,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    try:
+        db_room = crud.leave_chat_room(db, room_id, db_user)
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    add_chat_room_changed_task(background_tasks, db_room.company_id, db_room.id)
+    return {"room_id": db_room.id, "left": True}
+
+
+@app.get(
+    "/chat/rooms/{room_id}/messages",
+    response_model=List[schemas.ChatMessageResponse],
+)
+def read_chat_messages(
+    room_id: int,
+    before_id: Optional[int] = None,
+    after_id: Optional[int] = None,
+    limit: int = 50,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    limit = max(1, min(limit, 100))
+    try:
+        messages = crud.get_chat_messages(
+            db, room_id, db_user, before_id=before_id, after_id=after_id, limit=limit
+        )
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    return [chat_message_to_response(message) for message in messages]
+
+
+@app.post(
+    "/chat/rooms/{room_id}/messages",
+    response_model=schemas.ChatMessageResponse,
+)
+def create_chat_message(
+    room_id: int,
+    message: schemas.ChatMessageCreate,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    body = message.body.strip()
+    if not body:
+        raise HTTPException(status_code=400, detail="Message is empty")
+
+    try:
+        db_room, _ = crud.get_chat_room_for_member(db, room_id, db_user)
+        db_message, created = crud.create_chat_message(
+            db,
+            room_id,
+            db_user,
+            "text",
+            body=body,
+            client_msg_id=message.client_msg_id,
+        )
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    if created:
+        add_chat_message_tasks(background_tasks, db_room, db_message)
+    return chat_message_to_response(db_message)
+
+
+@app.post(
+    "/chat/rooms/{room_id}/files",
+    response_model=schemas.ChatMessageResponse,
+)
+def upload_chat_file(
+    room_id: int,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    client_msg_id: Optional[str] = Form(default=None, max_length=64),
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    try:
+        db_room, _ = crud.get_chat_room_for_member(db, room_id, db_user)
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    file_name = os.path.basename(file.filename or "file")[:255]
+    content_type = (file.content_type or "").lower()
+    if content_type not in CHAT_FILE_TYPES:
+        extension = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else ""
+        content_type = CHAT_FILE_EXTENSION_TYPES.get(extension, "")
+    extension = CHAT_FILE_TYPES.get(content_type)
+    if extension is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Only JPEG, PNG, WebP, HEIC images and PDF files are allowed",
+        )
+
+    file.file.seek(0, 2)
+    file_size = file.file.tell()
+    file.file.seek(0)
+    if file_size == 0:
+        raise HTTPException(status_code=400, detail="File is empty")
+    if file_size > CHAT_FILE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds 10 MB")
+
+    header = file.file.read(12)
+    file.file.seek(0)
+    if not is_valid_chat_file_signature(content_type, header):
+        raise HTTPException(status_code=400, detail="Invalid file")
+
+    storage_path = f"chat/{db_room.company_id}/{db_room.id}/{uuid.uuid4()}.{extension}"
+    try:
+        new_blob = get_storage_bucket().blob(storage_path)
+        new_blob.cache_control = "private, max-age=3600"
+        new_blob.upload_from_file(file.file, content_type=content_type)
+    except RuntimeError as error:
+        raise HTTPException(status_code=503, detail=str(error))
+    except Exception:
+        raise HTTPException(status_code=502, detail="Failed to upload file")
+
+    try:
+        db_message, created = crud.create_chat_message(
+            db,
+            room_id,
+            db_user,
+            "file",
+            client_msg_id=client_msg_id,
+            file_path=storage_path,
+            file_name=file_name,
+            file_size=file_size,
+            content_type=content_type,
+        )
+    except Exception as error:
+        db.rollback()
+        try:
+            new_blob.delete()
+        except Exception as cleanup_error:
+            print(f"Chat file cleanup failed: {cleanup_error}")
+        if isinstance(error, crud.ChatError):
+            raise_chat_error(error)
+        raise HTTPException(status_code=500, detail="Failed to save file message")
+
+    if not created:
+        # 재전송: 이미 저장된 메시지가 있으므로 방금 올린 파일은 지운다.
+        try:
+            new_blob.delete()
+        except Exception as cleanup_error:
+            print(f"Chat file cleanup failed: {cleanup_error}")
+    else:
+        add_chat_message_tasks(background_tasks, db_room, db_message)
+    return chat_message_to_response(db_message)
+
+
+@app.delete(
+    "/chat/messages/{message_id}",
+    response_model=schemas.ChatMessageResponse,
+)
+def delete_chat_message(
+    message_id: int,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    try:
+        db_message, file_path = crud.delete_chat_message(db, message_id, db_user)
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    if file_path and file_path.startswith(f"chat/{db_user.company_id}/"):
+        try:
+            get_storage_bucket().blob(file_path).delete()
+        except Exception as cleanup_error:
+            print(f"Chat file delete failed: {cleanup_error}")
+
+    background_tasks.add_task(
+        manager.broadcast,
+        db_user.company_id,
+        {
+            "type": "chat_message_deleted",
+            "payload": {"room_id": db_message.room_id, "message_id": db_message.id},
+        },
+    )
+    return chat_message_to_response(db_message)
+
+
+@app.put("/chat/rooms/{room_id}/read")
+def update_chat_read_state(
+    room_id: int,
+    request: schemas.ChatReadUpdate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_user = get_chat_user(firebase_claims, db)
+    try:
+        db_member = crud.update_chat_read_state(
+            db, room_id, db_user, request.last_read_message_id
+        )
+    except crud.ChatError as error:
+        raise_chat_error(error)
+
+    return {
+        "room_id": room_id,
+        "last_read_message_id": db_member.last_read_message_id,
+    }
