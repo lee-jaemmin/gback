@@ -20,7 +20,12 @@ import schemas
 from database import get_db, SessionLocal
 from typing import Optional
 from firebase_push import send_push_to_token
-from firebase_auth import get_verified_firebase_claims
+from firebase_auth import (
+    get_optional_firebase_claims,
+    get_verified_firebase_claims,
+    verify_firebase_token_or_none,
+)
+from starlette.concurrency import run_in_threadpool
 from firebase_storage import get_storage_bucket
 from datetime import datetime, UTC, date, timedelta
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -232,17 +237,34 @@ def create_company(
 
 
 @app.get("/companies/{company_id}", response_model=schemas.CompanyResponse)
-def read_company(company_id: str, db: Session = Depends(get_db)):
+def read_company(
+    company_id: str,
+    firebase_claims: Optional[dict] = Depends(get_optional_firebase_claims),
+    db: Session = Depends(get_db),
+):
     db_company = crud.get_company(db, company_id)
 
     if db_company is None:
         raise HTTPException(status_code=404, detail="Company not found")
-    return db_company
+
+    # 손님도 조회하는 API라 공개 유지. invite_code는 해당 매장 owner/admin에게만 노출
+    if firebase_claims is not None:
+        db_user = crud.get_user(db, firebase_claims["uid"])
+        if (
+            db_user is not None
+            and db_user.company_id == company_id
+            and db_user.role in {"owner", "admin"}
+        ):
+            return db_company
+    return _company_response_without_invite_code(db_company)
 
 
 @app.get("/companies", response_model=list[schemas.CompanyResponse])
 def read_companies(db: Session = Depends(get_db)):
-    return crud.get_companies(db)
+    return [
+        _company_response_without_invite_code(db_company)
+        for db_company in crud.get_companies(db)
+    ]
 
 
 @app.patch(
@@ -402,7 +424,11 @@ def get_company_floor_image_url(
 
 
 @app.get("/companies/invite-code/{invite_code}", response_model=schemas.CompanyResponse)
-def read_company_by_invite_code(invite_code: str, db: Session = Depends(get_db)):
+def read_company_by_invite_code(
+    invite_code: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
     db_company = crud.get_company_by_invite_code(db, invite_code)
     if db_company is None:
         raise HTTPException(status_code=404, detail="Company not found")
@@ -413,7 +439,12 @@ def read_company_by_invite_code(invite_code: str, db: Session = Depends(get_db))
     "/companies/{company_id}/regenerate-invite-code",
     response_model=schemas.CompanyResponse,
 )
-def regenerate_invite_code(company_id: str, db: Session = Depends(get_db)):
+def regenerate_invite_code(
+    company_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff(db, firebase_claims, company_id, {"owner", "admin"})
     result = crud.regenerate_invite_code(db, company_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Company not found")
@@ -549,7 +580,13 @@ def ensure_current_user(
 
 
 @app.post("/users", response_model=schemas.UserResponse)
-def create_user(user: schemas.UserCreate, db: Session = Depends(get_db)):
+def create_user(
+    user: schemas.UserCreate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    if user.id != firebase_claims["uid"]:
+        raise HTTPException(status_code=403, detail="Permission Denied")
     db_user = crud.get_user(db, user.id)
     if db_user is not None:
         raise HTTPException(status_code=400, detail="User alreay exists")
@@ -559,19 +596,25 @@ def create_user(user: schemas.UserCreate, db: Session = Depends(get_db)):
 @app.get("/users/{user_id}", response_model=schemas.UserResponse)
 def read_user(
     user_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
     db_user = crud.get_user(db, user_id)
     if db_user is None:
         raise HTTPException(status_code=404, detail="User not found")
+    # 본인 또는 같은 매장 직원만 조회 가능
+    if user_id != firebase_claims["uid"]:
+        _get_company_staff(db, firebase_claims, db_user.company_id)
     return db_user
 
 
 @app.get("/companies/{company_id}/users", response_model=list[schemas.UserResponse])
 def get_users_by_company(
     company_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
+    _get_company_staff(db, firebase_claims, company_id)
     return crud.get_users_by_company(db, company_id)
 
 
@@ -615,7 +658,14 @@ def update_user(
 
 
 @app.delete("/users/{user_id}")
-def delete_user(user_id: str, db: Session = Depends(get_db)):
+def delete_user(
+    user_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    # 회원 탈퇴: 본인만 가능
+    if user_id != firebase_claims["uid"]:
+        raise HTTPException(status_code=403, detail="Permission Denied")
     result = crud.delete_user(db, user_id)
     if result is False:
         raise HTTPException(status_code=404, detail="User not found")
@@ -1133,20 +1183,37 @@ def read_public_table(table_id: str, db: Session = Depends(get_db)):
 # BIDLIST API
 # =====================
 @app.post("/bid-lists", response_model=schemas.BidListResponse)
-def create_bid_list(bid: schemas.BidListCreate, db: Session = Depends(get_db)):
+def create_bid_list(
+    bid: schemas.BidListCreate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _, db_table = _get_company_staff_for_table(db, firebase_claims, bid.table_id)
+    if db_table.company_id != bid.company_id:
+        raise HTTPException(status_code=403, detail="Permission Denied")
     return crud.create_bid_list(db, bid)
 
 
 @app.get("/bid-lists/{bid_id}", response_model=schemas.BidListResponse)
-def read_bid_list(bid_id: int, db: Session = Depends(get_db)):
+def read_bid_list(
+    bid_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
     db_bid = crud.get_bid_list(db, bid_id)
     if db_bid is None:
         raise HTTPException(status_code=404, detail="BID NOT FOUND")
+    _get_company_staff(db, firebase_claims, db_bid.company_id)
     return db_bid
 
 
 @app.get("/tables/{table_id}/bid-lists", response_model=list[schemas.BidListResponse])
-def read_bid_lists(table_id: str, db: Session = Depends(get_db)):
+def read_bid_lists(
+    table_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff_for_table(db, firebase_claims, table_id)
     db_bid = crud.get_bid_list_by_table(db, table_id)
     if db_bid is None:
         raise HTTPException(status_code=404, detail="BID NOT FOUND ON TABLE")
@@ -1154,7 +1221,15 @@ def read_bid_lists(table_id: str, db: Session = Depends(get_db)):
 
 
 @app.get("/bid-lists/{bid_id}", response_model=schemas.BidListResponse)
-def update_bid_list(bid_id: int, db: Session = Depends(get_db)):
+def update_bid_list(
+    bid_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_bid = crud.get_bid_list(db, bid_id)
+    if db_bid is None:
+        raise HTTPException(status_code=404, detail="BID NOT FOUND")
+    _get_company_staff(db, firebase_claims, db_bid.company_id)
     db_bid = crud.update_bid_list(db, bid_id)
     if db_bid is None:
         raise HTTPException(status_code=404, detail="BID NOT FOUND")
@@ -1162,7 +1237,15 @@ def update_bid_list(bid_id: int, db: Session = Depends(get_db)):
 
 
 @app.delete("/bid-list/{bid_id}")
-def delete_bid(bid_id: int, db: Session = Depends(get_db)):
+def delete_bid(
+    bid_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_bid = crud.get_bid_list(db, bid_id)
+    if db_bid is None:
+        raise HTTPException(status_code=404, detail="Bid not found")
+    _get_company_staff(db, firebase_claims, db_bid.company_id)
     result = crud.delete_bid_list(db, bid_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Bid not found")
@@ -1309,8 +1392,15 @@ def read_items_by_category(
 
 @app.patch("/items/{item_id}", response_model=schemas.ItemResponse)
 def update_item(
-    item_id: int, item_update: schemas.ItemUpdate, db: Session = Depends(get_db)
+    item_id: int,
+    item_update: schemas.ItemUpdate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
 ):
+    db_item = crud.get_item(item_id, db)
+    if db_item is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+    _get_company_staff(db, firebase_claims, db_item.company_id)
     db_item = crud.update_item(item_id, item_update, db)
     if db_item is None:
         raise HTTPException(status_code=404, detail="Item not found")
@@ -1318,7 +1408,15 @@ def update_item(
 
 
 @app.delete("/items/{item_id}")
-def delete_item(item_id: int, db: Session = Depends(get_db)):
+def delete_item(
+    item_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_item = crud.get_item(item_id, db)
+    if db_item is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+    _get_company_staff(db, firebase_claims, db_item.company_id)
     result = crud.delete_item(db, item_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Item not found")
@@ -1347,6 +1445,34 @@ def _get_company_staff_for_table(
     if not is_company_staff:
         raise HTTPException(status_code=403, detail="Permission Denied")
     return db_user, db_table
+
+
+def _get_company_staff(
+    db: Session,
+    firebase_claims: dict,
+    company_id: Optional[str],
+    roles: set[str] = frozenset({"owner", "admin", "user"}),
+):
+    db_user = crud.get_user(db, firebase_claims["uid"])
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    is_company_staff = (
+        company_id is not None
+        and db_user.company_id == company_id
+        and db_user.role in roles
+    )
+    if not is_company_staff:
+        raise HTTPException(status_code=403, detail="Permission Denied")
+    return db_user
+
+
+def _company_response_without_invite_code(
+    db_company: models.Company,
+) -> schemas.CompanyResponse:
+    # 구버전 앱이 invite_code를 non-null String으로 파싱하므로 None 대신 ""로 숨김
+    return schemas.CompanyResponse.model_validate(db_company).model_copy(
+        update={"invite_code": ""}
+    )
 
 
 def _add_table_websocket_tasks(
@@ -1513,20 +1639,27 @@ async def delete_text_purchase(
 
 
 @app.get("/purchases/{purchase_id}", response_model=schemas.TablePurchaseResponse)
-def read_purchase(purchase_id: int, db: Session = Depends(get_db)):
+def read_purchase(
+    purchase_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
     db_purchase = crud.get_purchase(db, purchase_id)
     if db_purchase is None:
         raise HTTPException(status_code=404, detail="Purchase not found")
+    _get_company_staff_for_table(db, firebase_claims, db_purchase.table_id)
     return db_purchase
 
 
 @app.get(
     "/tables/{table_id}/purchases", response_model=list[schemas.TablePurchaseResponse]
 )
-def read_purchases_by_table(table_id: str, db: Session = Depends(get_db)):
-    db_table = crud.get_table(db, table_id)
-    if db_table is None:
-        raise HTTPException(status_code=404, detail="Table not found")
+def read_purchases_by_table(
+    table_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff_for_table(db, firebase_claims, table_id)
 
     return crud.get_purchases_by_table(db, table_id)
 
@@ -1535,17 +1668,27 @@ def read_purchases_by_table(table_id: str, db: Session = Depends(get_db)):
 def update_purchase(
     purchase_id: int,
     purchase_update: schemas.TablePurchaseUpdate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
     db_purchase = crud.get_purchase(db, purchase_id)
     if db_purchase is None:
         raise HTTPException(status_code=404, detail="Purchase not found")
+    _get_company_staff_for_table(db, firebase_claims, db_purchase.table_id)
 
     return crud.update_purchase(db, purchase_id, purchase_update)
 
 
 @app.delete("/purchases/{purchase_id}")
-def delete_purchase(purchase_id: int, db: Session = Depends(get_db)):
+def delete_purchase(
+    purchase_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_purchase = crud.get_purchase(db, purchase_id)
+    if db_purchase is None:
+        raise HTTPException(status_code=404, detail="Purchase not found")
+    _get_company_staff_for_table(db, firebase_claims, db_purchase.table_id)
     result = crud.delete_purchase(db, purchase_id)
     if result is True:
         return {"message": "Deleted purchase successfully"}
@@ -1558,16 +1701,16 @@ def delete_purchase(purchase_id: int, db: Session = Depends(get_db)):
 # =====================
 @app.post("/purchase-log", response_model=schemas.TablePurchaseLogResponse)
 def create_purchase_log(
-    log: schemas.TablePurchaseLogCreate, db: Session = Depends(get_db)
+    log: schemas.TablePurchaseLogCreate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
 ):
     # FK check
-    db_table = crud.get_table(db, log.table_id)
+    _, db_table = _get_company_staff_for_table(db, firebase_claims, log.table_id)
     db_item = crud.get_item(log.item_id, db)
     db_user = crud.get_user(db, log.user_id)
 
-    if db_table is None:
-        raise HTTPException(status_code=404, detail="Table not found")
-    if db_item is None:
+    if db_item is None or db_item.company_id != db_table.company_id:
         raise HTTPException(status_code=404, detail="Item not found")
     if db_user is None:
         raise HTTPException(status_code=404, detail="User not found")
@@ -1579,19 +1722,23 @@ def create_purchase_log(
     "/tables/{table_id}/purchase-logs",
     response_model=list[schemas.TablePurchaseLogResponse],
 )
-def read_purchase_log(table_id: str, db: Session = Depends(get_db)):
-    db_table = crud.get_table(db, table_id)
-    if db_table is None:
-        raise HTTPException(status_code=404, detail="Table not found")
+def read_purchase_log(
+    table_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff_for_table(db, firebase_claims, table_id)
     db_log = crud.get_purchase_logs(db, table_id)
     return db_log  # 비었으면 []
 
 
 @app.delete("/tables/{table_id}/purchase-logs")
-def delete_logs(table_id: str, db: Session = Depends(get_db)):
-    db_table = crud.get_table(db, table_id)
-    if db_table is None:
-        raise HTTPException(status_code=404, detail="Table not found")
+def delete_logs(
+    table_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff_for_table(db, firebase_claims, table_id)
 
     db_logs = crud.delete_logs(db, table_id)
     if db_logs is True:
@@ -1600,8 +1747,15 @@ def delete_logs(table_id: str, db: Session = Depends(get_db)):
 
 @app.delete("/purchase-logs/{log_id}")
 def delete_log_and_purchase(
-    log_id: int, background_tasks: BackgroundTasks, db: Session = Depends(get_db)
+    log_id: int,
+    background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
 ):
+    db_log = crud.get_purchase_log(db, log_id)
+    if db_log is None:
+        raise HTTPException(status_code=404, detail="Log not found")
+    _get_company_staff_for_table(db, firebase_claims, db_log.table_id)
     result = crud.delete_logs_and_purchases(db, log_id)
     # result = db_table
     if result == "Log not found":
@@ -2647,15 +2801,29 @@ async def slip_delete_bid(
 # =====================
 # RESERVATIONPURCHASE API
 # =====================
-@app.post("/res-purchases", response_model=schemas.ReservationPurchaseResponse)
-def create_res_purchase(
-    res_purchase: schemas.ReservationPurchaseCreate, db: Session = Depends(get_db)
+def _get_company_staff_for_reservation(
+    db: Session,
+    firebase_claims: dict,
+    reservation_id: int,
 ):
-    db_reservation = crud.get_reservation(db, res_purchase.reservation_id)
+    db_reservation = crud.get_reservation(db, reservation_id)
     if db_reservation is None:
         raise HTTPException(status_code=404, detail="Reservation not found")
+    _get_company_staff_for_table(db, firebase_claims, db_reservation.table_id)
+    return db_reservation
+
+
+@app.post("/res-purchases", response_model=schemas.ReservationPurchaseResponse)
+def create_res_purchase(
+    res_purchase: schemas.ReservationPurchaseCreate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    db_reservation = _get_company_staff_for_reservation(
+        db, firebase_claims, res_purchase.reservation_id
+    )
     db_item = crud.get_item(res_purchase.item_id, db)
-    if db_item is None:
+    if db_item is None or db_item.company_id != db_reservation.table.company_id:
         raise HTTPException(status_code=404, detail="Item not found")
     return crud.create_res_purchase(db, res_purchase)
 
@@ -2664,10 +2832,17 @@ def create_res_purchase(
     "/res-purchases/{res_purchase_id}",
     response_model=schemas.ReservationPurchaseResponse,
 )
-def read_res_purchase(res_purchase_id: int, db: Session = Depends(get_db)):
+def read_res_purchase(
+    res_purchase_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
     db_res_purchase = crud.get_res_purchase(db, res_purchase_id)
     if db_res_purchase is None:
         raise HTTPException(status_code=404, detail="ReservationPurchase not found")
+    _get_company_staff_for_reservation(
+        db, firebase_claims, db_res_purchase.reservation_id
+    )
     return db_res_purchase
 
 
@@ -2675,10 +2850,12 @@ def read_res_purchase(res_purchase_id: int, db: Session = Depends(get_db)):
     "/tables/{table_id}/res-purchases",
     response_model=list[schemas.ReservationPurchaseResponse],
 )
-def read_res_purchases_by_table(table_id: str, db: Session = Depends(get_db)):
-    db_table = crud.get_table(db, table_id)
-    if db_table is None:
-        raise HTTPException(status_code=404, detail="Table not found")
+def read_res_purchases_by_table(
+    table_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff_for_table(db, firebase_claims, table_id)
     return crud.get_res_purchases_by_table(db, table_id)
 
 
@@ -2687,11 +2864,11 @@ def read_res_purchases_by_table(table_id: str, db: Session = Depends(get_db)):
     response_model=list[schemas.ReservationPurchaseResponse],
 )
 def read_res_purchases_by_reservation(
-    reservation_id: int, db: Session = Depends(get_db)
+    reservation_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
 ):
-    db_reservation = crud.get_reservation(db, reservation_id)
-    if db_reservation is None:
-        raise HTTPException(status_code=404, detail="Reservation not found")
+    _get_company_staff_for_reservation(db, firebase_claims, reservation_id)
     return crud.get_res_purchases_by_reservation(db, reservation_id)
 
 
@@ -2712,8 +2889,15 @@ def update_res_purchase(
 @app.delete("/res-purchases/{res_purchase_id}")
 def delete_res_purchase(
     res_purchase_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
+    db_res_purchase = crud.get_res_purchase(db, res_purchase_id)
+    if db_res_purchase is None:
+        raise HTTPException(status_code=404, detail="ReservationPurchase not found")
+    _get_company_staff_for_reservation(
+        db, firebase_claims, db_res_purchase.reservation_id
+    )
     db_res_purchase = crud.delete_res_purchase(db, res_purchase_id)
 
     if db_res_purchase is False:
@@ -2728,11 +2912,12 @@ def delete_res_purchase(
 async def reservation_check_in(
     reservation_id: int,
     background_tasks: BackgroundTasks,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
-    db_reservation = crud.get_reservation(db, reservation_id)
-    if db_reservation is None:
-        raise HTTPException(status_code=404, detail="Reservation not found")
+    db_reservation = _get_company_staff_for_reservation(
+        db, firebase_claims, reservation_id
+    )
     db_table = crud.get_table(db, db_reservation.table_id)
     deleted_staff_payload = schemas.ReservationResponse.model_validate(
         db_reservation
@@ -2842,12 +3027,25 @@ async def table_out(
     return result
 
 
-@app.get("/histories/{history_id}", response_model=schemas.TableHistoryResponse)
-def read_history(history_id: int, db: Session = Depends(get_db)):
+def _get_company_staff_for_history(
+    db: Session,
+    firebase_claims: dict,
+    history_id: int,
+):
     db_history = crud.get_history(db, history_id)
     if db_history is None:
         raise HTTPException(status_code=404, detail="History not found")
+    _get_company_staff(db, firebase_claims, db_history.company_id)
     return db_history
+
+
+@app.get("/histories/{history_id}", response_model=schemas.TableHistoryResponse)
+def read_history(
+    history_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    return _get_company_staff_for_history(db, firebase_claims, history_id)
 
 
 @app.get(
@@ -2887,8 +3085,12 @@ def read_histories_by_table(
     response_model=list[schemas.TableHistoryResponse],
 )
 def read_histories_by_company(
-    company_id: str, business_date: Optional[date] = None, db: Session = Depends(get_db)
+    company_id: str,
+    business_date: Optional[date] = None,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
 ):
+    _get_company_staff(db, firebase_claims, company_id)
     db_company = crud.get_company(db, company_id)
     if db_company is None:
         raise HTTPException(status_code=404, detail="Company not found")
@@ -2910,10 +3112,15 @@ def read_histories_by_company(
     "/history-purchases/{history_purchase_id}",
     response_model=schemas.TableHistoryPurchaseResponse,
 )
-def read_history_purchase(history_purchase_id: int, db: Session = Depends(get_db)):
+def read_history_purchase(
+    history_purchase_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
     db_history_purchase = crud.get_history_purchase(db, history_purchase_id)
     if db_history_purchase is None:
         raise HTTPException(status_code=404, detail="HistoryPurchase not found")
+    _get_company_staff_for_history(db, firebase_claims, db_history_purchase.history_id)
     return db_history_purchase
 
 
@@ -2921,10 +3128,12 @@ def read_history_purchase(history_purchase_id: int, db: Session = Depends(get_db
     "/tables/{table_id}/history-purchases",
     response_model=list[schemas.TableHistoryPurchaseResponse],
 )
-def read_history_purchases_by_table(table_id: str, db: Session = Depends(get_db)):
-    db_table = crud.get_table(db, table_id)
-    if db_table is None:
-        raise HTTPException(status_code=404, detail="Table not found")
+def read_history_purchases_by_table(
+    table_id: str,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff_for_table(db, firebase_claims, table_id)
     return crud.get_history_purchases_by_table(db, table_id)
 
 
@@ -2932,10 +3141,12 @@ def read_history_purchases_by_table(table_id: str, db: Session = Depends(get_db)
     "/histories/{history_id}/history-purchases",
     response_model=list[schemas.TableHistoryPurchaseResponse],
 )
-def read_history_purchases_by_history(history_id: int, db: Session = Depends(get_db)):
-    db_history = crud.get_history(db, history_id)
-    if db_history is None:
-        raise HTTPException(status_code=404, detail="History not found")
+def read_history_purchases_by_history(
+    history_id: int,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff_for_history(db, firebase_claims, history_id)
     return crud.get_history_purchases_by_history(db, history_id)
 
 
@@ -3098,7 +3309,13 @@ async def move_table(
 # =====================
 
 
-@app.post("/debug/push")
+def require_non_production():
+    # 디버그 API는 production에서 숨김 (staging 수동 테스트용으로만 사용)
+    if APP_ENV == "production":
+        raise HTTPException(status_code=404, detail="Not Found")
+
+
+@app.post("/debug/push", dependencies=[Depends(require_non_production)])
 def debug_push(token: str):
     try:
         message_id = send_push_to_token(
@@ -3119,12 +3336,14 @@ def debug_push(token: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/debug/check-expired-timers")
+@app.post(
+    "/debug/check-expired-timers", dependencies=[Depends(require_non_production)]
+)
 def check_expired_timers():
     return run_expired_timer_check()
 
 
-@app.get("/debug/scheduler")
+@app.get("/debug/scheduler", dependencies=[Depends(require_non_production)])
 def debug_scheduler():
     jobs = []
 
@@ -3230,8 +3449,10 @@ def read_notifications_by_company(
     company_id: str,
     start_time: datetime,
     end_time: datetime,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
+    _get_company_staff(db, firebase_claims, company_id)
     db_company = crud.get_company(db, company_id)
     if db_company is None:
         raise HTTPException(status_code=404, detail="Company not found")
@@ -3255,8 +3476,31 @@ start_scheduler()
 # =====================
 # WEBSOCKET
 # =====================
+def is_company_staff_token(token: Optional[str], company_id: str) -> bool:
+    firebase_claims = verify_firebase_token_or_none(token)
+    if firebase_claims is None:
+        return False
+    db = SessionLocal()
+    try:
+        db_user = crud.get_user(db, firebase_claims["uid"])
+        return (
+            db_user is not None
+            and db_user.company_id == company_id
+            and db_user.role in {"owner", "admin", "user"}
+        )
+    finally:
+        db.close()
+
+
 @app.websocket("/ws/companies/{company_id}")
-async def websocket_company(websocket: WebSocket, company_id: str):
+async def websocket_company(
+    websocket: WebSocket, company_id: str, token: Optional[str] = None
+):
+    # 브라우저 WebSocket은 헤더를 못 보내므로 Firebase ID 토큰을 쿼리(?token=)로 받음
+    if not await run_in_threadpool(is_company_staff_token, token, company_id):
+        await websocket.close(code=1008)
+        return
+
     await manager.connect(company_id, websocket)
 
     try:
@@ -3338,7 +3582,12 @@ def clear_invalid_fcm_tokens(user_ids: list[str]):
 # SET MENU API
 # =====================
 @app.post("/set-menus", response_model=schemas.SetMenuResponse)
-def create_set_menu(set_menu: schemas.SetMenuCreate, db: Session = Depends(get_db)):
+def create_set_menu(
+    set_menu: schemas.SetMenuCreate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
+    db: Session = Depends(get_db),
+):
+    _get_company_staff(db, firebase_claims, set_menu.company_id)
     db_company = crud.get_company(db, set_menu.company_id)
     if db_company is None:
         raise HTTPException(status_code=404, detail="Company not found")
@@ -3368,8 +3617,10 @@ def update_set_menu(
     company_id: str,
     set_menu_id: int,
     set_menu_update: schemas.SetMenuUpdate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
+    _get_company_staff(db, firebase_claims, company_id)
     db_company = crud.get_company(db, company_id)
     if db_company is None:
         raise HTTPException(status_code=404, detail="Company not found")
@@ -3398,11 +3649,16 @@ def update_set_menu_item(
     company_id: str,
     set_menu_item_id: int,
     set_menu_item_update: schemas.SetMenuItemUpdate,
+    firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
+    _get_company_staff(db, firebase_claims, company_id)
     db_company = crud.get_company(db, company_id)
     if db_company is None:
         raise HTTPException(status_code=404, detail="Company not found")
+    db_set_menu_item = crud.get_set_menu_item(db, set_menu_item_id)
+    if db_set_menu_item is None or db_set_menu_item.set_menu.company_id != company_id:
+        raise HTTPException(status_code=404, detail="Set Item not found")
 
     result = crud.update_set_menu_item(db, set_menu_item_id, set_menu_item_update)
     if result is None:
