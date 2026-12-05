@@ -3817,7 +3817,11 @@ def add_chat_message_tasks(
             "payload": {"room_id": db_room.id, "message_id": message.id},
         },
     )
-    if message.message_type == "file":
+    if message.message_type == "file" and (message.content_type or "").startswith(
+        "image/"
+    ):
+        content = "사진을 보냈습니다"
+    elif message.message_type == "file":
         content = f"파일: {message.file_name or '첨부파일'}"
     else:
         content = message.body or ""
