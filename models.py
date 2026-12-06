@@ -47,6 +47,13 @@ class Company(Base):
     address = Column(String, nullable=False)
     sections = Column(JSON, nullable=False, default=lambda: ["A", "B", "C", "D", "E"])
     bid_end_at = Column(Time, default=lambda: time(22,0), server_default="22:00:00",nullable=False)
+    # 입찰 운영 요일 (ISO weekday: 1=월 ... 7=일). 포함되지 않은 요일은 정가제로 운영.
+    bid_days = Column(
+        JSON,
+        nullable=False,
+        default=lambda: [1, 2, 3, 4, 5, 6, 7],
+        server_default="[1,2,3,4,5,6,7]",
+    )
 
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at = Column(

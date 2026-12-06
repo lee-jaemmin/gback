@@ -232,6 +232,8 @@ def update_company(db: Session, company_id: str, company_update: CompanyUpdate):
         db_company.insta = company_update.insta
     if company_update.bid_end_at is not None:
         db_company.bid_end_at = company_update.bid_end_at
+    if company_update.bid_days is not None:
+        db_company.bid_days = sorted(set(company_update.bid_days))
 
     db.commit()
     db.refresh(db_company)

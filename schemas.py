@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field, model_validator
-from typing import Optional, List, Literal
+from typing import Annotated, Optional, List, Literal
 from datetime import datetime, date, time
 
 
@@ -15,9 +15,13 @@ class CompanyCreate(BaseModel):
     name: str
     address: str
 
+# ISO weekday: 1=월 ... 7=일
+BidDay = Annotated[int, Field(ge=1, le=7)]
+
 class CompanyUpdate(BaseModel):
     insta: Optional[str] = None
     bid_end_at: Optional[time] = None
+    bid_days: Optional[list[BidDay]] = None
 
 class CompanyResponse(BaseModel):
     id: str
@@ -31,6 +35,7 @@ class CompanyResponse(BaseModel):
     region: Optional[str] = ""
     floor_image_path: Optional[str] = ""
     bid_end_at: time
+    bid_days: list[int] = [1, 2, 3, 4, 5, 6, 7]
 
     class Config:
         from_attributes = True
