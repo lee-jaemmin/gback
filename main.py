@@ -2673,6 +2673,22 @@ def slip_read_bid_schedule(
     )
 
 
+@app.get(
+    "/slip/tables/{table_id}/bids",
+    response_model=list[schemas.CustomerReservationResponse],
+)
+def slip_read_table_bids(
+    table_id: str,
+    _: None = Depends(verify_slip_bridge),
+    db: Session = Depends(get_db),
+):
+    # /public/tables/{table_id}/reservations와 같은 응답(이름·전화번호 제외)
+    db_table = crud.get_table(db, table_id)
+    if db_table is None:
+        raise HTTPException(status_code=404, detail="Table not found")
+    return crud.get_reservations_by_table(db, table_id)
+
+
 @app.get("/slip/mybids", response_model=list[schemas.SlipMyBidResponse])
 def slip_read_my_bids(
     slip_user_id: str = Depends(get_slip_user_id),
