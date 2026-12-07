@@ -1879,6 +1879,9 @@ def delete_slip_reservation(db: Session, reservation_id: int, slip_user_id: str)
     db_table = get_table(db, db_reservation.table_id)
     if db_table is None:
         return "TABLE NOT FOUND"
+    # 확정된 예약은 손님(SLIP)이 취소할 수 없다. 취소가 필요하면 업장이 직원 앱에서 처리한다.
+    if db_reservation.is_fixed:
+        return "ALREADY FIXED"
     if _slip_change_locked(db_reservation):
         return "CHANGE LOCKED"
 
