@@ -600,6 +600,7 @@ class SlipBoardTable(BaseModel):
     id: str
     tablename: str
     section: str
+    status: str  # "available" | "inuse"
     least_bid_price: Optional[int] = None
     offer_products: Optional[str] = None
     bid_available: bool

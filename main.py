@@ -2624,6 +2624,7 @@ def slip_read_board(
             id=table.id,
             tablename=table.tablename,
             section=table.section,
+            status=table.status,
             least_bid_price=table.least_bid_price,
             offer_products=table.offer_products,
             bid_available=bool(table.bid_available),
