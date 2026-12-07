@@ -1498,9 +1498,41 @@ def update_reservation(
         if existing_fixed is not None:
             db.rollback()
             return "FIXED RESERVATION ALREADY EXISTS"
+
+    # 테이블 이동 검사: 확정 예약은 이동 불가, 같은 매장 + 확정 예약 없는 테이블로만 이동 가능
+    db_to_table = None
+    if (
+        reservation_update.table_id is not None
+        and reservation_update.table_id != db_reservation.table_id
+    ):
+        if db_reservation.is_fixed or reservation_update.is_fixed is True:
+            db.rollback()
+            return "FIXED RESERVATION CANNOT MOVE"
+        db_to_table = (
+            db.query(TableMaster)
+            .filter(TableMaster.id == reservation_update.table_id)
+            .with_for_update()
+            .first()
+        )
+        if db_to_table is None:
+            db.rollback()
+            return "TABLE NOT FOUND"
+        if db_to_table.company_id != db_table.company_id:
+            db.rollback()
+            return "PERMISSION DENIED"
+        to_table_fixed = (
+            db.query(Reservation)
+            .filter(
+                Reservation.table_id == db_to_table.id,
+                Reservation.is_fixed.is_(True),
+            )
+            .first()
+        )
+        if to_table_fixed is not None:
+            db.rollback()
+            return "TABLE ALREADY RESERVED"
+
     changed_tables = []
-    if reservation_update.table_id is not None:
-        db_reservation.table_id = reservation_update.table_id
     if reservation_update.reservation_time is not None:
         db_reservation.reservation_time = reservation_update.reservation_time
         # db_table.reserved_at = reservation_update.reservation_time
@@ -1508,6 +1540,18 @@ def update_reservation(
         db_reservation.customer_name = reservation_update.customer_name
     if reservation_update.customer_phone is not None:
         db_reservation.customer_phone = reservation_update.customer_phone
+    if db_to_table is not None:
+        db_from_table = db_table
+        db_reservation.table_id = db_to_table.id
+        db.flush()
+        # 등록/삭제와 같은 기준으로 테이블 예약 상태 재계산
+        db_to_table.has_reservations = True
+        db_to_table.reserved_at = db_reservation.reservation_time
+        if not get_reservations_by_table(db, db_from_table.id):
+            db_from_table.has_reservations = False
+            db_from_table.reserved_at = None
+        changed_tables.append(db_to_table)  # 이동한 테이블도 웹소켓 갱신
+        db_table = db_to_table  # 이후 금액 비교는 이동한 테이블 기준
     if reservation_update.bid_price is not None:
         top_reservation = (
             db.query(Reservation)

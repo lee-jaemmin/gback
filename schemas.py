@@ -528,6 +528,7 @@ class ReservationUpdate(BaseModel):
     fixed_at: Optional[datetime] = None
     table_id: Optional[str] = None
     arrival_at: Optional[datetime] = None
+    reason: Optional[str] = Field(default=None, max_length=200)  # 직원 테이블 이동 사유 (고객 알림톡 발송용)
 
 class ReservationResponse(ReservationBase):
     id: int

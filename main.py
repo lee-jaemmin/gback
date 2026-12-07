@@ -1192,6 +1192,7 @@ async def allow_all_bids(
                 {
                     "#{매장명}": db_company.name,
                     "#{테이블이름}": table.tablename,
+                    "#{예약시간}": top_bid.reservation_time
                 },
             )
     db.commit()
