@@ -161,6 +161,42 @@ def send_reservation_cancelled_push(company_id: str, table_id: str, tablename: s
     clear_invalid_fcm_tokens(invalid_user_ids)
 
 
+def send_reservation_registered_push(company_id: str, table_id: str, tablename: str):
+    db = SessionLocal()
+    try:
+        users = crud.get_users_by_company(db, company_id)
+        push_targets = {}
+        for user in users:
+            if (
+                user.role in {"owner", "admin", "user"}
+                and user.fcmtoken
+                and user.is_push_on is not False
+            ):
+                push_targets.setdefault(user.fcmtoken, []).append(user.id)
+    finally:
+        db.close()
+
+    invalid_user_ids = []
+    for token, user_ids in push_targets.items():
+        try:
+            send_push_to_token(
+                token=token,
+                title="예약 등록",
+                body=f"{tablename} 테이블에 예약이 등록되었습니다.",
+                data={
+                    "type": "reservation_registered",
+                    "table_id": table_id,
+                    "company_id": company_id,
+                },
+            )
+        except Exception as e:
+            print(f"예약 등록 푸시 발송 실패 user_ids: {user_ids}: {e}")
+            if is_invalid_fcm_token_error(e):
+                invalid_user_ids.extend(user_ids)
+
+    clear_invalid_fcm_tokens(invalid_user_ids)
+
+
 def start_scheduler():
     if APP_ENV != "production":
         print(f"[Scheduler] disabled in {APP_ENV}")
@@ -1825,6 +1861,28 @@ def add_reservation_payload_websocket_tasks(
     )
 
 
+def add_reservation_registered_notification(
+    background_tasks: BackgroundTasks,
+    db: Session,
+    db_table: models.TableMaster,
+):
+    # 직원 등록·손님 앱·SLIP 모든 예약 등록에서 호출. 알림 목록 저장 + 직원 푸시.
+    db_notification = models.Notification(
+        company_id=db_table.company_id,
+        title="예약 등록",
+        body=f"{db_table.tablename} 테이블에 예약이 등록되었습니다.",
+        type="reservation_registered",
+    )
+    db.add(db_notification)
+    db.commit()
+    background_tasks.add_task(
+        send_reservation_registered_push,
+        db_table.company_id,
+        db_table.id,
+        db_table.tablename,
+    )
+
+
 def _register_reservation_and_broadcast( # 예약 등록 공통 처리 함수
     table_id: str,
     register: schemas.ReservationCreate,
@@ -1881,6 +1939,7 @@ def _register_reservation_and_broadcast( # 예약 등록 공통 처리 함수
         db_table.company_id,
         reservation,
     )
+    add_reservation_registered_notification(background_tasks, db, db_table)
 
     if outbid_reservation is not None and not outbid_reservation.slip_user_id:
         db_company = crud.get_company(db, db_table.company_id)
@@ -2755,6 +2814,7 @@ async def slip_register_bid(
     add_slip_table_websocket_tasks(background_tasks, db_table)
     add_reservation_websocket_tasks(background_tasks, db_table.company_id, reservation)
     add_outbid_alimtalk_task(background_tasks, db, outbid_reservation, db_table)
+    add_reservation_registered_notification(background_tasks, db, db_table)
     return reservation
 
 
