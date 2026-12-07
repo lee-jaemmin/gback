@@ -2652,6 +2652,26 @@ def slip_read_board(
     )
 
 
+@app.get(
+    "/slip/companies/{company_id}/bid-schedule",
+    response_model=schemas.SlipBidScheduleResponse,
+)
+def slip_read_bid_schedule(
+    company_id: str,
+    _: None = Depends(verify_slip_bridge),
+    db: Session = Depends(get_db),
+):
+    db_company = crud.get_company(db, company_id)
+    if db_company is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+
+    return schemas.SlipBidScheduleResponse(
+        company_id=db_company.id,
+        bid_days=list(db_company.bid_days or []),
+        bid_end_at=db_company.bid_end_at,
+    )
+
+
 @app.get("/slip/mybids", response_model=list[schemas.SlipMyBidResponse])
 def slip_read_my_bids(
     slip_user_id: str = Depends(get_slip_user_id),

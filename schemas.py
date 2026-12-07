@@ -615,6 +615,11 @@ class SlipBoardResponse(BaseModel):
     bid_end_at: Optional[datetime] = None
     floor_image_url: Optional[str] = None
 
+class SlipBidScheduleResponse(BaseModel):
+    company_id: str
+    bid_days: list[int]  # ISO weekday: 1=월 ... 7=일, 미포함 요일은 정가제
+    bid_end_at: time  # 매장 기본 입찰 마감 시각 (KST)
+
 class SlipMyBidResponse(BaseModel):
     id: int
     table_id: str
