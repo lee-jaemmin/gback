@@ -1703,7 +1703,7 @@ def delete_reservation(
 # SLIP 손님 입찰 (서버 간 호출 전용). 손님 식별은 slip_user_id.
 # ========================
 SLIP_MAX_BIDS = 3
-SLIP_CHANGE_LOCK = timedelta(hours=2)  # 도착 2시간 전부터 수정·취소 불가
+SLIP_CHANGE_LOCK = timedelta(hours=1)  # 도착 1시간 전부터 취소·시간 변경 불가 (금액 변경은 가능)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -1843,7 +1843,8 @@ def update_slip_reservation(
     db.refresh(db_reservation)
     if db_table is None:
         return "TABLE NOT FOUND"
-    if _slip_change_locked(db_reservation):
+    # 도착 1시간 전부터는 시간 변경 불가(시간을 미뤄 취소 잠금을 피하는 것 방지). 금액은 변경 가능.
+    if reservation_time is not None and _slip_change_locked(db_reservation):
         return "CHANGE LOCKED"
 
     outbid_reservation = None
