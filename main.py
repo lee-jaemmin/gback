@@ -2710,7 +2710,7 @@ async def slip_register_bid(
         bid.reservation_time,
         bid.customer_name.strip(),
         to_slip_server_phone(bid.customer_phone),
-    )
+    ) # 검사와 더불어 등록
     raise_slip_error(result)
     reservation, outbid_reservation = result
 
