@@ -1050,7 +1050,10 @@ def set_tables_bid_end_at_all(
     db_tables = crud.get_tables_by_company(db, db_company.id)
     for table in db_tables:
         table.bid_end_at = bid_option.bid_end_at
-    db_company.bid_end_at = bid_option.bid_end_at
+    # Company.bid_end_at은 KST 기준 Time 컬럼이므로 KST 시각으로 변환해 저장한다.
+    db_company.bid_end_at = (
+        crud._as_utc(bid_option.bid_end_at).astimezone(crud.KST).time()
+    )
     db.commit()
     return {"message": "set bid end at success"}
 
@@ -1187,7 +1190,7 @@ async def allow_all_bids(
             background_tasks.add_task(
                 solapi_alimtalk.send_alimtalk,
                 top_bid.customer_phone,
-                "KA01TP260918001413298TOpXYrgbaAL",
+                "KA01TP261207035555213O3ktS52zh0A",
                 "KA01PF260917045443138PqRAzw6E07o",
                 {
                     "#{매장명}": db_company.name,
@@ -1947,7 +1950,7 @@ def _register_reservation_and_broadcast( # 예약 등록 공통 처리 함수
         background_tasks.add_task(
             solapi_alimtalk.send_alimtalk,
             outbid_reservation.customer_phone,
-            "KA01TP261030063106160YcMUXm3SyIL",
+            "KA01TP261207034742666H16DPw3izxz",
             "KA01PF260917045443138PqRAzw6E07o",
             {"#{매장명}": db_company.name, "#{테이블이름}": db_table.tablename},
         )
@@ -2247,7 +2250,7 @@ async def update_reservation(
             background_tasks.add_task(
                 solapi_alimtalk.send_alimtalk,
                 reservation_user.phonenumber,
-                "KA01TP260918001413298TOpXYrgbaAL",
+                "KA01TP261207035555213O3ktS52zh0A",
                 "KA01PF260917045443138PqRAzw6E07o",
                 {
                     "#{매장명}": db_company.name,
@@ -2259,7 +2262,7 @@ async def update_reservation(
         background_tasks.add_task(
             solapi_alimtalk.send_alimtalk,
             outbid_reservation.customer_phone,
-            "KA01TP261030063106160YcMUXm3SyIL",
+            "KA01TP261207034742666H16DPw3izxz",
             "KA01PF260917045443138PqRAzw6E07o",
             {"#{매장명}": db_company.name, "#{테이블이름}": db_table.tablename},
         )
@@ -2556,7 +2559,7 @@ async def customer_update_reservation(
         background_tasks.add_task(
             solapi_alimtalk.send_alimtalk,
             outbid_reservation.customer_phone,
-            "KA01TP261030063106160YcMUXm3SyIL",
+            "KA01TP261207034742666H16DPw3izxz",
             "KA01PF260917045443138PqRAzw6E07o",
             {"#{매장명}": db_company.name, "#{테이블이름}": db_to_table.tablename},
         )
@@ -2658,7 +2661,7 @@ def add_outbid_alimtalk_task(
     background_tasks.add_task(
         solapi_alimtalk.send_alimtalk,
         outbid_reservation.customer_phone,
-        "KA01TP261030063106160YcMUXm3SyIL",
+        "KA01TP261207034742666H16DPw3izxz",
         "KA01PF260917045443138PqRAzw6E07o",
         {"#{매장명}": db_company.name, "#{테이블이름}": db_table.tablename},
     )
