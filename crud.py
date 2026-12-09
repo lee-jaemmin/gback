@@ -1520,6 +1520,13 @@ def update_reservation(
         if db_to_table.company_id != db_table.company_id:
             db.rollback()
             return "PERMISSION DENIED"
+        # 입찰 가능(bid_available)하고 확정 예약(is_reserved)이 없는 테이블로만 이동
+        if db_to_table.is_reserved:
+            db.rollback()
+            return "TABLE ALREADY RESERVED"
+        if not db_to_table.bid_available:
+            db.rollback()
+            return "MOVE TABLE BID NOT AVAILABLE"
         to_table_fixed = (
             db.query(Reservation)
             .filter(
@@ -2571,12 +2578,11 @@ def move_table(db: Session, from_table_id: str, to_table_id: str):
 
     if db_from.status == "available":
         return "FROM TABLE NOT USING"
-    if db_to.status != "available":
+    if db_to.status == "inuse":
         return "TO TABLE ALREADY IN USE"
     # 확정 예약(is_reserved)이 걸린 테이블로는 옮기지 않는다
     if db_to.is_reserved:
         return "TO TABLE RESERVED"
-
     from_table_purchases = get_purchases_by_table(db, from_table_id)
     from_text_purchases = get_text_purchases_by_table(db, from_table_id)
 

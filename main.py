@@ -2182,6 +2182,8 @@ async def update_reservation(
         raise HTTPException(status_code=409, detail="Fixed reservation can't be moved")
     if result == "TABLE ALREADY RESERVED":
         raise HTTPException(status_code=409, detail="Table already reserved")
+    if result == "MOVE TABLE BID NOT AVAILABLE":
+        raise HTTPException(status_code=409, detail="Table bid not available")
 
     # 확정된 테이블
     payload = schemas.TableResponse.model_validate(db_table).model_dump(mode="json")
