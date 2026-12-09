@@ -2166,6 +2166,14 @@ async def update_reservation(
         raise HTTPException(status_code=409, detail="Fixed Reservation Already Exists")
     if result == "PERMISSION DENIED":
         raise HTTPException(status_code=403, detail="Permission Denied")
+    if result == "CURRENT USER NOT FOUND":
+        raise HTTPException(status_code=404, detail="User not found")
+    if result == "TABLE NOT FOUND":
+        raise HTTPException(status_code=404, detail="Table not found")
+    if result == "FIXED RESERVATION CANNOT MOVE":
+        raise HTTPException(status_code=409, detail="Fixed reservation can't be moved")
+    if result == "TABLE ALREADY RESERVED":
+        raise HTTPException(status_code=409, detail="Table already reserved")
 
     # 확정된 테이블
     payload = schemas.TableResponse.model_validate(db_table).model_dump(mode="json")
@@ -2272,6 +2280,20 @@ async def update_reservation(
             "KA01TP261207034742666H16DPw3izxz",
             "KA01PF260917045443138PqRAzw6E07o",
             {"#{매장명}": db_company.name, "#{테이블이름}": db_table.tablename},
+        )
+    if updated_reservation.table_id != previous_table_id:  # 직원의 테이블 이동
+        db_company = crud.get_company(db, db_table.company_id)
+        db_to_table = crud.get_table(db, updated_reservation.table_id)
+        background_tasks.add_task(
+            solapi_alimtalk.send_alimtalk,
+            updated_reservation.customer_phone,
+            "KA01TP261208042449284p12IClgDLRB",
+            "KA01PF260917045443138PqRAzw6E07o",
+            {
+                "#{매장명}": db_company.name,
+                "#{테이블번호}": db_to_table.tablename,
+                "#{이동사유}": reservation_update.reason or "-",
+            },
         )
     return updated_reservation
 
