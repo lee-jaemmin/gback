@@ -1058,6 +1058,14 @@ def set_tables_bid_end_at_all(
     return {"message": "set bid end at success"}
 
 
+def format_alimtalk_time(value: Optional[datetime]) -> str:
+    # DB 예약시간(UTC)을 알림톡용 KST 문자열로 변환. 빈 값은 SOLAPI가 거절할 수 있어 "-"
+    if value is None:
+        return "-"
+    kst_time = crud._as_utc(value).astimezone(crud.KST)
+    return f"{kst_time.month}월 {kst_time.day}일 {kst_time:%H:%M}"
+
+
 @app.patch("/allow-all-bids/{company_id}")
 async def allow_all_bids(
     company_id: str,
@@ -1195,7 +1203,7 @@ async def allow_all_bids(
                 {
                     "#{매장명}": db_company.name,
                     "#{테이블이름}": table.tablename,
-                    "#{예약시간}": top_bid.reservation_time
+                    "#{예약시간}": format_alimtalk_time(top_bid.reservation_time),
                 },
             )
     db.commit()
@@ -2270,6 +2278,9 @@ async def update_reservation(
                 {
                     "#{매장명}": db_company.name,
                     "#{테이블이름}": db_table.tablename,
+                    "#{예약시간}": format_alimtalk_time(
+                        updated_reservation.reservation_time
+                    ),
                 },
             )
     if outbid_reservation is not None:
@@ -3404,6 +3415,8 @@ async def move_table(
         raise HTTPException(status_code=422, detail="FROM TABLE NOT USING")
     if result == "TO TABLE ALREADY IN USE":
         raise HTTPException(status_code=409, detail="TO TABLE ALREADY IN USE")
+    if result == "TO TABLE RESERVED":
+        raise HTTPException(status_code=409, detail="TO TABLE RESERVED")
     payload = schemas.TableResponse.model_validate(result).model_dump(mode="json")
     background_tasks.add_task(
         manager.broadcast, db_company.id, {"type": "table_updated", "payload": payload}
