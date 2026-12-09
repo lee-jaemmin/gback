@@ -1945,7 +1945,7 @@ def _register_reservation_and_broadcast( # 예약 등록 공통 처리 함수
     )
     add_reservation_registered_notification(background_tasks, db, db_table)
 
-    if outbid_reservation is not None and not outbid_reservation.slip_user_id:
+    if outbid_reservation is not None:
         db_company = crud.get_company(db, db_table.company_id)
         background_tasks.add_task(
             solapi_alimtalk.send_alimtalk,
@@ -2242,14 +2242,21 @@ async def update_reservation(
                 "reservation_deleted",
             )
 
-    if just_fixed and reservation_user is not None and not updated_reservation.slip_user_id:
+    # SLIP 예약은 앱 회원이 없으므로 SLIP에서 인증된 예약 번호로 보낸다.
+    if updated_reservation.slip_user_id:
+        fixed_phone = updated_reservation.customer_phone
+    elif reservation_user is not None:
+        fixed_phone = reservation_user.phonenumber
+    else:
+        fixed_phone = None
+    if just_fixed and (reservation_user is not None or updated_reservation.slip_user_id):
         db_company = crud.get_company(db, db_table.company_id)
-        if reservation_user.phonenumber is None:
+        if fixed_phone is None:
             print("알림톡 번호 없음.")
         else:
             background_tasks.add_task(
                 solapi_alimtalk.send_alimtalk,
-                reservation_user.phonenumber,
+                fixed_phone,
                 "KA01TP261207035555213O3ktS52zh0A",
                 "KA01PF260917045443138PqRAzw6E07o",
                 {
@@ -2257,7 +2264,7 @@ async def update_reservation(
                     "#{테이블이름}": db_table.tablename,
                 },
             )
-    if outbid_reservation is not None and not outbid_reservation.slip_user_id:
+    if outbid_reservation is not None:
         db_company = crud.get_company(db, db_table.company_id)
         background_tasks.add_task(
             solapi_alimtalk.send_alimtalk,
@@ -2554,7 +2561,7 @@ async def customer_update_reservation(
         db_reservation,
     )
 
-    if outbid_reservation is not None and not outbid_reservation.slip_user_id:
+    if outbid_reservation is not None:
         db_company = crud.get_company(db, db_to_table.company_id)
         background_tasks.add_task(
             solapi_alimtalk.send_alimtalk,
@@ -2654,8 +2661,8 @@ def add_outbid_alimtalk_task(
     outbid_reservation: Optional[models.Reservation],
     db_table: models.TableMaster,
 ):
-    # SLIP 입찰은 번호가 인증되지 않았으므로 알림톡을 보내지 않는다.
-    if outbid_reservation is None or outbid_reservation.slip_user_id:
+    # SLIP 입찰 번호는 SLIP에서 휴대전화 인증을 마친 번호이므로 그대로 보낸다.
+    if outbid_reservation is None:
         return
     db_company = crud.get_company(db, db_table.company_id)
     background_tasks.add_task(
