@@ -1933,7 +1933,12 @@ def delete_slip_reservation(db: Session, reservation_id: int, slip_user_id: str)
     # 확정된 예약은 손님(SLIP)이 취소할 수 없다. 취소가 필요하면 업장이 직원 앱에서 처리한다.
     if db_reservation.is_fixed:
         return "ALREADY FIXED"
-    if _slip_change_locked(db_reservation):
+    # 같은 테이블이 다른 손님으로 확정됐으면 내 신청은 의미가 없으니 도착 1시간 전 잠금과 상관없이 지울 수 있다.
+    taken_by_other = any(
+        r.is_fixed and r.id != db_reservation.id
+        for r in get_reservations_by_table(db, db_table.id)
+    )
+    if not taken_by_other and _slip_change_locked(db_reservation):
         return "CHANGE LOCKED"
 
     was_fixed = db_reservation.is_fixed
