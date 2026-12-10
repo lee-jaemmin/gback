@@ -70,7 +70,7 @@ class UserBase(BaseModel):
     username: str
     email: str
     fcmtoken: Optional[str] = None
-    tablecardfields: List[str] = Field(default_factory=lambda: ["purchases", "persons"])
+    tablecardfields: List[str] = Field(default_factory=lambda: ["purchases", "price"])
     is_push_on: bool = True
     signup_from: Optional[str] = Field(default=None, max_length=100)
 

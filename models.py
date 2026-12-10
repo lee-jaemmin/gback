@@ -79,7 +79,7 @@ class User(Base):
 
     tablecardfields = Column(
         JSON,
-        default=lambda: ["purchases", "persons"],
+        default=lambda: ["purchases", "price"],
         nullable=False,
     )
 
