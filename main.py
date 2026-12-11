@@ -2143,6 +2143,9 @@ async def update_reservation(
     if requester is None:
         raise HTTPException(status_code=403, detail="User not found")
 
+    # crud 안에서 같은 객체가 refresh되므로 호출 전에 값을 저장
+    was_fixed = bool(db_reservation.is_fixed)
+
     reservations_to_delete = []
     if reservation_update.is_fixed is True:
         delete_targets = (
@@ -2285,6 +2288,21 @@ async def update_reservation(
                     ),
                 },
             )
+    # 직원의 확정 취소 (예: 확정 후 10분 내 예약금 미입금). is_fixed는 직원만 바꿀 수 있음
+    just_unfixed = was_fixed and not updated_reservation.is_fixed
+    if just_unfixed and fixed_phone is not None:
+        db_company = crud.get_company(db, db_table.company_id)
+        background_tasks.add_task(
+            solapi_alimtalk.send_alimtalk,
+            fixed_phone,
+            "KA01TP261207034436629uif87WA51Dl",
+            "KA01PF260917045443138PqRAzw6E07o",
+            {
+                "#{매장명}": db_company.name,
+                "#{테이블번호}": db_table.tablename,
+                "#{취소사유}": reservation_update.reason or "-",
+            },
+        )
     if outbid_reservation is not None:
         db_company = crud.get_company(db, db_table.company_id)
         background_tasks.add_task(
