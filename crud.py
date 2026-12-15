@@ -29,6 +29,7 @@ from models import (
 from schemas import (
     CompanyCreate,
     CompanyUpdate,
+    CompanyInstaUpdate,
     UserCreate,
     UserUpdate,
     TableCreate,
@@ -224,12 +225,34 @@ def get_companies(db: Session):  # 전체 회사 반환
     return db.query(Company).all()
 
 
+def update_company_insta(
+    db: Session, company_id: str, insta_update: CompanyInstaUpdate
+):
+    db_company = get_company(db, company_id)
+    if db_company is None:
+        return None
+    if insta_update.insta is not None:
+        db_company.insta = insta_update.insta
+
+    db.commit()
+    db.refresh(db_company)
+    return db_company
+
+
 def update_company(db: Session, company_id: str, company_update: CompanyUpdate):
     db_company = get_company(db, company_id)
     if db_company is None:
         return None
-    if company_update.insta is not None:
-        db_company.insta = company_update.insta
+    current_sections = list(db_company.sections or [])
+    if company_update.sort_sections_alphabetically:
+        db_company.sections = sorted(
+            current_sections, key=lambda section: (section.casefold(), section)
+        )
+    elif company_update.sections is not None:
+        # 순서 변경만 허용: 현재 섹션과 구성(개수/중복 포함)이 같아야 한다.
+        if sorted(company_update.sections) != sorted(current_sections):
+            return "Sections Changed"
+        db_company.sections = list(company_update.sections)
     if company_update.bid_end_at is not None:
         db_company.bid_end_at = company_update.bid_end_at
     if company_update.bid_days is not None:

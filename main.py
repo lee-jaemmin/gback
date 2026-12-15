@@ -494,7 +494,7 @@ def regenerate_invite_code(
 )
 def upload_insta_url(
     company_id: str,
-    company_update: schemas.CompanyUpdate,
+    insta_update: schemas.CompanyInstaUpdate,
     db: Session = Depends(get_db),
     firebase_claim: dict = Depends(get_verified_firebase_claims),
 ):
@@ -509,9 +509,34 @@ def upload_insta_url(
     }
     if not is_staff:
         raise HTTPException(status_code=403, detail="Permission Denied")
+    result = crud.update_company_insta(db, company_id, insta_update)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Company not found")
+
+    return result
+
+
+@app.patch("/companies/{company_id}", response_model=schemas.CompanyResponse)
+def update_company(
+    company_id: str,
+    company_update: schemas.CompanyUpdate,
+    db: Session = Depends(get_db),
+    firebase_claim: dict = Depends(get_verified_firebase_claims),
+):
+    db_user = crud.get_user(db, firebase_claim["uid"])
+    if db_user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    is_manager = db_user.company_id == company_id and db_user.role in {
+        "owner",
+        "admin",
+    }
+    if not is_manager:
+        raise HTTPException(status_code=403, detail="Permission Denied")
     result = crud.update_company(db, company_id, company_update)
     if result is None:
         raise HTTPException(status_code=404, detail="Company not found")
+    if result == "Sections Changed":
+        raise HTTPException(status_code=409, detail="Sections Changed")
 
     return result
 

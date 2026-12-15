@@ -18,10 +18,16 @@ class CompanyCreate(BaseModel):
 # ISO weekday: 1=월 ... 7=일
 BidDay = Annotated[int, Field(ge=1, le=7)]
 
-class CompanyUpdate(BaseModel):
+class CompanyInstaUpdate(BaseModel):
     insta: Optional[str] = None
+
+class CompanyUpdate(BaseModel):
     bid_end_at: Optional[time] = None
     bid_days: Optional[list[BidDay]] = None
+    # 직접 정렬: 현재 섹션 전체를 원하는 순서로 전달 (구성이 다르면 409)
+    sections: Optional[list[str]] = None
+    # True면 백엔드에서 알파벳 순서로 정렬 (sections보다 우선)
+    sort_sections_alphabetically: Optional[bool] = None
 
 class CompanyResponse(BaseModel):
     id: str
