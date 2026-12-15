@@ -240,7 +240,10 @@ def update_company_insta(
 
 
 def update_company(db: Session, company_id: str, company_update: CompanyUpdate):
-    db_company = get_company(db, company_id)
+    # sections 검사~저장 사이에 다른 요청이 끼어들지 않도록 행 잠금
+    db_company = (
+        db.query(Company).filter(Company.id == company_id).with_for_update().first()
+    )
     if db_company is None:
         return None
     current_sections = list(db_company.sections or [])
