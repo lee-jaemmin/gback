@@ -2193,13 +2193,8 @@ def table_out(
 
     out_at = datetime.now(UTC)
     business_date_source = db_table.registered_at or out_at
-    registered_at = db_table.registered_at
-    if registered_at is not None and registered_at.tzinfo is None:
-        registered_at = registered_at.replace(tzinfo=UTC)
-    should_create_history = (
-        registered_at is None
-        or out_at - registered_at > timedelta(minutes=20)
-    )
+    # 총 금액이 0인 테이블(서비스 테이블 등)은 히스토리를 남기지 않음
+    should_create_history = (db_table.total_price or 0) > 0
 
     db_history = None
     if should_create_history:
