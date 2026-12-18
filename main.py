@@ -197,9 +197,32 @@ def send_reservation_registered_push(company_id: str, table_id: str, tablename: 
     clear_invalid_fcm_tokens(invalid_user_ids)
 
 
+def run_bid_end_refresh():
+    db = SessionLocal()
+    try:
+        crud.refresh_bid_end_at(db)
+        print("[Bid End Refresh] 완료")
+    except Exception as e:
+        print(f"[Bid End Refresh Error] {e}")
+    finally:
+        db.close()
+
+
 def start_scheduler():
     if APP_ENV != "production":
-        print(f"[Scheduler] disabled in {APP_ENV}")
+        # 개발·staging: 14시 초기화(입찰 삭제)와 알림은 끄고, 테이블 입찰 마감 날짜만 매일 오늘로 옮깁니다.
+        # 초기화가 없으면 마감 시각이 지난 날짜에 머물러 SLIP 입찰이 모두 'Bid closed'로 거절되기 때문입니다.
+        if scheduler.running:
+            return
+        run_bid_end_refresh()
+        scheduler.add_job(
+            run_bid_end_refresh,
+            CronTrigger(hour=14, minute=0, timezone=ZoneInfo("Asia/Seoul")),
+            id="bid_end_refresh",
+            replace_existing=True,
+        )
+        scheduler.start()
+        print(f"[Scheduler] {APP_ENV}: only bid_end_at refresh at 14:00 KST")
         return
 
     if scheduler.running:
@@ -2682,8 +2705,16 @@ def get_slip_user_id(
     return x_slip_user_id.lower()
 
 
+# SLIP에서 한국 휴대전화 대신 이메일로 인증한 외국인 손님. 번호 칸에 이 문자열이 그대로 저장되고
+# (직원 앱에 그대로 보임), 사람마다 끝의 #태그가 달라 손님 구분(같은 번호의 다른 입찰 정리)에도 그대로 쓰입니다.
+# 알림톡은 0으로 시작하는 번호만 보내므로 건너뛰고, 알림은 SLIP이 이메일로 보냅니다.
+SLIP_EMAIL_GUEST_RE = re.compile(r"외국인 손님 · 이메일 인증 #[A-Z0-9]{4,8}")
+
+
 def to_slip_server_phone(value: str) -> str:
     # Flutter toReservationServerPhone과 같은 저장 형식(+82…). 해외 번호는 + 숫자 그대로.
+    if SLIP_EMAIL_GUEST_RE.fullmatch(value.strip()):
+        return value.strip()
     digits = re.sub(r"\D", "", value)
     if re.fullmatch(r"8210\d{8}", digits):
         return f"+{digits}"

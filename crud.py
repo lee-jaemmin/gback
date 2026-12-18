@@ -2525,6 +2525,24 @@ def get_notification_by_company(
 # ========================
 
 
+def refresh_bid_end_at(db: Session):
+    """개발·staging 전용: 테이블 입찰 마감(bid_end_at)을 오늘(서울) 날짜의 매장 마감 시각으로 옮깁니다.
+    입찰·테이블 상태는 건드리지 않습니다(운영은 reset_daily_state가 같은 값을 넣습니다)."""
+    now_kst = datetime.now(KST)
+    try:
+        for company in db.query(Company).all():
+            if company.bid_end_at is None:
+                continue
+            db.query(TableMaster).filter(TableMaster.company_id == company.id).update(
+                {TableMaster.bid_end_at: datetime.combine(now_kst.date(), company.bid_end_at, tzinfo=KST)},
+                synchronize_session=False,
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
 def reset_daily_state(db: Session):
     try:
         # 아직 사용 중인 테이블 아웃 처리(히스토리)

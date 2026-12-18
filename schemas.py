@@ -597,7 +597,7 @@ class SlipBidCreate(BaseModel):
     bid_price: int = Field(ge=0)
     reservation_time: datetime
     customer_name: str = Field(min_length=1, max_length=40)
-    customer_phone: str = Field(min_length=8, max_length=20)
+    customer_phone: str = Field(min_length=8, max_length=40)  # 이메일 인증 외국인은 '외국인 손님 · 이메일 인증 #K3F9'
 
 class SlipBidUpdate(BaseModel):
     bid_price: Optional[int] = Field(default=None, ge=0)
