@@ -28,6 +28,8 @@ class CompanyUpdate(BaseModel):
     sections: Optional[list[str]] = None
     # True면 백엔드에서 알파벳 순서로 정렬 (sections보다 우선)
     sort_sections_alphabetically: Optional[bool] = None
+    auto_allow: Optional[bool] = None
+    auto_shift: Optional[bool] = None
 
 class CompanyResponse(BaseModel):
     id: str
@@ -42,6 +44,8 @@ class CompanyResponse(BaseModel):
     floor_image_path: Optional[str] = ""
     bid_end_at: time
     bid_days: list[int] = [1, 2, 3, 4, 5, 6, 7]
+    auto_allow: bool = False
+    auto_shift: bool = False
 
     class Config:
         from_attributes = True

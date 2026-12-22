@@ -260,6 +260,10 @@ def update_company(db: Session, company_id: str, company_update: CompanyUpdate):
         db_company.bid_end_at = company_update.bid_end_at
     if company_update.bid_days is not None:
         db_company.bid_days = sorted(set(company_update.bid_days))
+    if company_update.auto_allow is not None:
+        db_company.auto_allow = company_update.auto_allow
+    if company_update.auto_shift is not None:
+        db_company.auto_shift = company_update.auto_shift
 
     db.commit()
     db.refresh(db_company)
@@ -1654,19 +1658,14 @@ def delete_fixed_users_reservations(
 ):
     changed_tables = []
     changed_table_ids = set()
-    # SLIP 입찰은 전화번호가 인증되지 않았으므로 SLIP 사용자 id로 같은 손님을 찾는다.
-    same_customer = (
-        Reservation.slip_user_id == reservation.slip_user_id
-        if reservation.slip_user_id
-        else and_(
-            Reservation.customer_phone == reservation.customer_phone,
-            Reservation.slip_user_id.is_(None),
-        )
-    )
+    # 같은 손님은 번호로 찾는다. SLIP도 휴대전화 인증 번호(외국인은 사람마다 다른 '이메일 인증 #태그')를 쓴다.
+    # 번호 없이 직원이 등록한 예약끼리 서로 지워지지 않도록 빈 번호는 건너뛴다.
+    if not reservation.customer_phone:
+        return changed_tables
     reservations_left = (
         db.query(Reservation)
         .filter(
-            same_customer,
+            Reservation.customer_phone == reservation.customer_phone,
             Reservation.id != reservation.id,
         )
         .all()
@@ -1690,29 +1689,193 @@ def delete_fixed_users_reservations(
     # 예약이 삭제된 테이블 리스트 반환
 
 
-def no_show(db: Session, reservation_id: int, user: User):
-    db_reservation = get_reservation(db, reservation_id)
-    if not db_reservation.is_fixed:
-        return "NOT A FIXED RESERVATION"
-
-    db_table = get_table(db, db_reservation.table_id)
-    if db_table is None:
-        return "TABLE NOT FOUND"
-    ## 스태프만 노쇼 처리할 수 있게 안전장치 설정
-    is_company_staff = (
-        user.role in {"owner", "admin", "user"}
-        and user.company_id == db_table.company_id
+def get_top_bid(db: Session, table_id: str):
+    bids = get_reservations_by_table(db, table_id)
+    if not bids:
+        return None
+    # 동일 금액 -> 선착순 판단위해 min
+    return min(
+        bids,
+        key=lambda bid: (
+            -(bid.bid_price or 0),  # min이니까 반대로 하기 위해 -
+            bid.created_at,
+            bid.id,
+        ),
     )
-    if not is_company_staff:
-        return "PERMISSION DENIED"
 
+
+def fix_top_bid(
+    db: Session,
+    db_table: TableMaster,
+    top_bid: Reservation,
+    fixed_by: str,
+):
+    # 최고 입찰 확정 공통 처리(전체 수락 / 자동 수락 / 노쇼 후 다음 예약). 커밋은 호출자가 한다.
+    db_bid_history = BidHistory(
+        company_id=db_table.company_id,
+        company_name=db_table.company.name,
+        table_id=db_table.id,
+        table_name=db_table.tablename,
+        reservation_id=top_bid.id,
+        min_price=db_table.least_bid_price or 0,
+        bid_price=top_bid.bid_price or 0,
+        extra_income=(top_bid.bid_price or 0) - (db_table.least_bid_price or 0),
+    )
+    db.add(db_bid_history)
+
+    top_bid.is_fixed = True
+    db_table.is_reserved = True
+    db_table.from_bid = True
+    db_table.base_price = top_bid.bid_price or 0
+    db_table.total_price = db_table.base_price
+    top_bid.fixed_at = datetime.now(UTC)
+    top_bid.fixed_by = fixed_by
+    return delete_fixed_users_reservations(db, top_bid)
+
+
+SYSTEM_USER_ID = "system"  # 스케줄러 자동 처리의 fixed_by
+
+
+def _fixed_alimtalk_job(db_company: Company, db_table: TableMaster, top_bid: Reservation):
+    # 세션이 닫힌 뒤 알림톡을 보내므로 필요한 값만 꺼내 둔다.
+    return {
+        "phone": top_bid.customer_phone,
+        "company_name": db_company.name,
+        "tablename": db_table.tablename,
+        "reservation_time": top_bid.reservation_time,
+    }
+
+
+def is_auto_allow_due(db_company: Company, now_kst: datetime) -> bool:
+    end_at = db_company.bid_end_at
+    return (
+        now_kst.isoweekday() in (db_company.bid_days or [])
+        and end_at is not None
+        and (now_kst.hour, now_kst.minute) == (end_at.hour, end_at.minute)
+    )
+
+
+def auto_allow_bids(db: Session, now_kst: datetime):
+    """auto_allow 매장: bid_days인 날 bid_end_at(분 단위)에 전체 수락과 같은 처리를 한다.
+    매분 실행되며 마감 시각과 같은 분일 때만 동작한다. 확정 알림톡 정보 목록을 반환."""
+    alimtalk_jobs = []
+    companies = db.query(Company).filter(Company.auto_allow.is_(True)).all()
+    for db_company in companies:
+        if not is_auto_allow_due(db_company, now_kst):
+            continue
+        try:
+            db_tables = (
+                db.query(TableMaster)
+                .filter(
+                    TableMaster.company_id == db_company.id,
+                    TableMaster.is_reserved.is_(False),
+                )
+                .with_for_update()
+                .all()
+            )
+            company_jobs = []
+            for db_table in db_tables:
+                top_bid = get_top_bid(db, db_table.id)
+                if top_bid is None:
+                    continue
+                fix_top_bid(db, db_table, top_bid, SYSTEM_USER_ID)
+                company_jobs.append(_fixed_alimtalk_job(db_company, db_table, top_bid))
+            db.commit()
+            alimtalk_jobs.extend(company_jobs)
+        except Exception as e:
+            db.rollback()
+            print(f"[Auto Allow Error] company_id: {db_company.id}, e: {e}")
+    return alimtalk_jobs
+
+
+AUTO_SHIFT_GRACE = timedelta(minutes=10)
+
+
+def auto_shift_reservations(db: Session):
+    """auto_shift 매장: 확정 예약이 예약 시간 10분이 지나도 입장하지 않으면 노쇼 처리하고
+    같은 테이블의 다음 최고 입찰을 확정한다. 노쇼/확정 알림톡 정보를 반환."""
+    now = datetime.now(UTC)
+    noshow_jobs = []
+    fixed_jobs = []
+    candidate_ids = [
+        reservation_id
+        for (reservation_id,) in db.query(Reservation.id)
+        .join(TableMaster, TableMaster.id == Reservation.table_id)
+        .join(Company, Company.id == TableMaster.company_id)
+        .filter(
+            Company.auto_shift.is_(True),
+            Reservation.is_fixed.is_(True),
+            Reservation.reservation_time.isnot(None),
+            Reservation.reservation_time <= now - AUTO_SHIFT_GRACE,
+        )
+        .all()
+    ]
+    for reservation_id in candidate_ids:
+        try:
+            db_reservation = get_reservation(db, reservation_id)
+            if db_reservation is None:
+                continue
+            db_table = (
+                db.query(TableMaster)
+                .filter(TableMaster.id == db_reservation.table_id)
+                .with_for_update()
+                .first()
+            )
+            # 잠금 이후 다시 읽기: 그 사이 입장/삭제/확정 취소됐을 수 있다.
+            db_reservation = (
+                db.query(Reservation)
+                .filter(Reservation.id == reservation_id)
+                .populate_existing()
+                .first()
+            )
+            if db_table is None or db_reservation is None or not db_reservation.is_fixed:
+                db.rollback()
+                continue
+            # 예약 시간이 이미 지난 다음 예약이 확정되자마자 노쇼되지 않도록 확정 시각 기준으로도 10분을 준다.
+            deadline = max(
+                _as_utc(db_reservation.reservation_time),
+                _as_utc(db_reservation.fixed_at or db_reservation.reservation_time),
+            ) + AUTO_SHIFT_GRACE
+            if now < deadline:
+                db.rollback()
+                continue
+
+            db_company = db_table.company
+            noshow_user = apply_no_show(db, db_reservation, db_table)
+            company_fixed_job = None
+            next_bid = get_top_bid(db, db_table.id)
+            if next_bid is not None:
+                fix_top_bid(db, db_table, next_bid, SYSTEM_USER_ID)
+                company_fixed_job = _fixed_alimtalk_job(db_company, db_table, next_bid)
+            db.commit()
+
+            if noshow_user is not None:
+                noshow_jobs.append(
+                    {
+                        "phone": noshow_user.phonenumber,
+                        "company_name": db_company.name,
+                        "tablename": db_table.tablename,
+                    }
+                )
+            if company_fixed_job is not None:
+                fixed_jobs.append(company_fixed_job)
+        except Exception as e:
+            db.rollback()
+            print(f"[Auto Shift Error] reservation_id: {reservation_id}, e: {e}")
+    return noshow_jobs, fixed_jobs
+
+
+def apply_no_show(db: Session, db_reservation: Reservation, db_table: TableMaster):
+    # 노쇼 공통 처리(직원 노쇼 / 자동 노쇼). 커밋은 호출자가 한다. 노쇼 카운트가 오른 손님 User 반환.
     reservation_user = (
         db.query(User)
         .filter(User.phonenumber == db_reservation.customer_phone)
         .first()
     )
+    noshow_user = None
     if reservation_user is not None and reservation_user.role == "customer":
         reservation_user.no_show += 1
+        noshow_user = reservation_user
 
     bid_history = db.query(BidHistory).filter(BidHistory.reservation_id == db_reservation.id).first()
     if bid_history is not None:
@@ -1730,6 +1893,26 @@ def no_show(db: Session, reservation_id: int, user: User):
         db_table.is_reserved = False
         db_table.reserved_at = None
     db_table.is_reserved = False
+    return noshow_user
+
+
+def no_show(db: Session, reservation_id: int, user: User):
+    db_reservation = get_reservation(db, reservation_id)
+    if not db_reservation.is_fixed:
+        return "NOT A FIXED RESERVATION"
+
+    db_table = get_table(db, db_reservation.table_id)
+    if db_table is None:
+        return "TABLE NOT FOUND"
+    ## 스태프만 노쇼 처리할 수 있게 안전장치 설정
+    is_company_staff = (
+        user.role in {"owner", "admin", "user"}
+        and user.company_id == db_table.company_id
+    )
+    if not is_company_staff:
+        return "PERMISSION DENIED"
+
+    apply_no_show(db, db_reservation, db_table)
     db.commit()
     return db_table  # 최신화된 테이블 정보 보냄. 그래야 웹소켓에 씀
 
@@ -2523,24 +2706,6 @@ def get_notification_by_company(
 # ========================
 # RESET
 # ========================
-
-
-def refresh_bid_end_at(db: Session):
-    """개발·staging 전용: 테이블 입찰 마감(bid_end_at)을 오늘(서울) 날짜의 매장 마감 시각으로 옮깁니다.
-    입찰·테이블 상태는 건드리지 않습니다(운영은 reset_daily_state가 같은 값을 넣습니다)."""
-    now_kst = datetime.now(KST)
-    try:
-        for company in db.query(Company).all():
-            if company.bid_end_at is None:
-                continue
-            db.query(TableMaster).filter(TableMaster.company_id == company.id).update(
-                {TableMaster.bid_end_at: datetime.combine(now_kst.date(), company.bid_end_at, tzinfo=KST)},
-                synchronize_session=False,
-            )
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
 
 
 def reset_daily_state(db: Session):

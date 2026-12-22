@@ -197,34 +197,64 @@ def send_reservation_registered_push(company_id: str, table_id: str, tablename: 
     clear_invalid_fcm_tokens(invalid_user_ids)
 
 
-def run_bid_end_refresh():
-    db = SessionLocal()
+def send_fixed_alimtalks(jobs: list[dict]):
+    # 예약 확정 알림톡 (전체 수락과 같은 템플릿)
+    for job in jobs:
+        if not job["phone"]:
+            print("알림톡 번호 없음.")
+            continue
+        solapi_alimtalk.send_alimtalk(
+            job["phone"],
+            "KA01TP261207035555213O3ktS52zh0A",
+            "KA01PF260917045443138PqRAzw6E07o",
+            {
+                "#{매장명}": job["company_name"],
+                "#{테이블이름}": job["tablename"],
+                "#{예약시간}": format_alimtalk_time(job["reservation_time"]),
+            },
+        )
+
+
+def run_auto_allow_bids():
+    db = SessionLocal()  # 스케줄러: http 요청 아님. 그래서 직접 db 연결을 만든다.
     try:
-        crud.refresh_bid_end_at(db)
-        print("[Bid End Refresh] 완료")
+        alimtalk_jobs = crud.auto_allow_bids(db, datetime.now(crud.KST))
     except Exception as e:
-        print(f"[Bid End Refresh Error] {e}")
+        db.rollback()
+        print(f"[Auto Allow Error] {e}")
+        return
     finally:
         db.close()
+    # 웹소켓은 보내지 않는다. 프런트는 새로고침 시 반영.
+    if alimtalk_jobs:
+        print(f"[Auto Allow] fixed={len(alimtalk_jobs)}")
+    send_fixed_alimtalks(alimtalk_jobs)
+
+
+def run_auto_shift():
+    db = SessionLocal()
+    try:
+        noshow_jobs, fixed_jobs = crud.auto_shift_reservations(db)
+    except Exception as e:
+        db.rollback()
+        print(f"[Auto Shift Error] {e}")
+        return
+    finally:
+        db.close()
+    if noshow_jobs or fixed_jobs:
+        print(f"[Auto Shift] noshow_alimtalk={len(noshow_jobs)}, fixed={len(fixed_jobs)}")
+    # 직원 노쇼 처리와 같은 노쇼 알림톡
+    for job in noshow_jobs:
+        solapi_alimtalk.send_alimtalk(
+            job["phone"],
+            "KA01TP26091800592800836Ki9hg280T",
+            "KA01PF260917045443138PqRAzw6E07o",
+            {"#{매장명}": job["company_name"], "#{테이블번호}": job["tablename"]},
+        )
+    send_fixed_alimtalks(fixed_jobs)
 
 
 def start_scheduler():
-    if APP_ENV != "production":
-        # 개발·staging: 14시 초기화(입찰 삭제)와 알림은 끄고, 테이블 입찰 마감 날짜만 매일 오늘로 옮깁니다.
-        # 초기화가 없으면 마감 시각이 지난 날짜에 머물러 SLIP 입찰이 모두 'Bid closed'로 거절되기 때문입니다.
-        if scheduler.running:
-            return
-        run_bid_end_refresh()
-        scheduler.add_job(
-            run_bid_end_refresh,
-            CronTrigger(hour=14, minute=0, timezone=ZoneInfo("Asia/Seoul")),
-            id="bid_end_refresh",
-            replace_existing=True,
-        )
-        scheduler.start()
-        print(f"[Scheduler] {APP_ENV}: only bid_end_at refresh at 14:00 KST")
-        return
-
     if scheduler.running:
         return
 
@@ -241,9 +271,24 @@ def start_scheduler():
         id="daily_reset",
         replace_existing=True,
     )
+    scheduler.add_job(
+        run_auto_allow_bids,
+        CronTrigger(minute="*", timezone=ZoneInfo("Asia/Seoul")),
+        id="auto_allow_bids",
+        replace_existing=True,
+        misfire_grace_time=30,
+    )
+    scheduler.add_job(
+        run_auto_shift,
+        "interval",
+        seconds=30,
+        id="auto_shift",
+        replace_existing=True,
+    )
     scheduler.start()
     print("[Scheduler] expired timer checker started")
     print("[Scheduler] daily reset scheduled at 14:00 KST")
+    print("[Scheduler] auto allow / auto shift started")
 
 
 @asynccontextmanager
@@ -1142,37 +1187,10 @@ async def allow_all_bids(
     )
 
     for table in db_tables:
-        bids = crud.get_reservations_by_table(db, table.id)
-        if not bids:
+        top_bid = crud.get_top_bid(db, table.id)
+        if top_bid is None:
             continue
-        # 동일 금액 -> 선착순 판단위해 min
-        top_bid = min(
-            bids,
-            key=lambda bid: (
-                -(bid.bid_price or 0),  # min이니까 반대로 하기 위해 -
-                bid.created_at,
-                bid.id,
-            ),
-        )
-        db_bid_history = models.BidHistory(
-            company_id=table.company_id,
-            company_name=table.company.name,
-            table_id=table.id,
-            table_name=table.tablename,
-            reservation_id=top_bid.id,
-            min_price=table.least_bid_price or 0,
-            bid_price=top_bid.bid_price or 0,
-            extra_income=(top_bid.bid_price or 0) - (table.least_bid_price or 0),
-        )
-        db.add(db_bid_history)
-
-        top_bid.is_fixed = True
-        table.is_reserved = True
-        table.from_bid = True
-        table.base_price = top_bid.bid_price or 0
-        table.total_price = table.base_price
-        top_bid.fixed_at = datetime.now(UTC)
-        top_bid.fixed_by = db_user.id
+        # delete_fixed_users_reservations와 같은 기준(번호, 빈 번호 제외)으로 삭제될 예약을 미리 알린다.
         reservations_to_delete = (
             db.query(models.Reservation)
             .filter(
@@ -1180,6 +1198,8 @@ async def allow_all_bids(
                 models.Reservation.id != top_bid.id,
             )
             .all()
+            if top_bid.customer_phone
+            else []
         )
         for deleted_reservation in reservations_to_delete:
             add_reservation_websocket_tasks(
@@ -1188,7 +1208,7 @@ async def allow_all_bids(
                 deleted_reservation,
                 event_type="reservation_deleted",
             )
-        changed_tables = crud.delete_fixed_users_reservations(db, top_bid)
+        changed_tables = crud.fix_top_bid(db, table, top_bid, db_user.id)
 
         payload = schemas.TableResponse.model_validate(table).model_dump(mode="json")
         customer_payload = schemas.CustomerTableResponse.model_validate(

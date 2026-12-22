@@ -54,6 +54,10 @@ class Company(Base):
         default=lambda: [1, 2, 3, 4, 5, 6, 7],
         server_default="[1,2,3,4,5,6,7]",
     )
+    # 입찰 마감(bid_days의 bid_end_at)에 최고 입찰 자동 확정
+    auto_allow = Column(Boolean, nullable=False, default=False, server_default="false")
+    # 확정 예약이 예약 시간 10분이 지나도 입장하지 않으면 노쇼 처리 후 다음 최고 입찰 확정
+    auto_shift = Column(Boolean, nullable=False, default=False, server_default="false")
 
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at = Column(
