@@ -2045,6 +2045,19 @@ def register_slip_reservation(
     if bid_price < (db_table.least_bid_price or 0):
         return "PRICE TOO LOW"
 
+    # 한 매장에는 한 건만 신청할 수 있다(직원이 같은 번호로 등록한 예약 포함).
+    same_company_reservation = (
+        db.query(Reservation)
+        .join(TableMaster, TableMaster.id == Reservation.table_id)
+        .filter(
+            Reservation.customer_phone == customer_phone,
+            TableMaster.company_id == company_id,
+        )
+        .first()
+    )
+    if same_company_reservation is not None:
+        return "ALREADY IN COMPANY"
+
     count = (
         db.query(Reservation)
         .filter(Reservation.customer_phone == customer_phone)

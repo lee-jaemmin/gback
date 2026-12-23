@@ -2763,6 +2763,7 @@ SLIP_ERROR_STATUS = {
     "BID CLOSED": (409, "Bid closed"),
     "PRICE TOO LOW": (409, "Price too low"),
     "TOO MANY RESERVATIONS": (409, "Too many reservations"),
+    "ALREADY IN COMPANY": (409, "Reservation already exists in company"),
     "RESERVATION ALREADY EXISTS": (409, "Reservation already exists"),
     "CHANGE LOCKED": (409, "Reservation can't be modified"),
     "ALREADY FIXED": (409, "Reservation already fixed"),
