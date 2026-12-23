@@ -1382,9 +1382,20 @@ def register_reservation(
     if user.role == "customer":
         if not user.phone_verified or not user.phonenumber:
             return "PHONE VERIFICATION NEEDED"
+    else:
+        if not is_company_staff:
+            return "PERMISSION DENIED"
+
+    # 손님은 본인 번호, 직원 등록은 직원이 입력한 번호로 같은 손님을 식별한다.
+    customer_phone = (
+        user.phonenumber
+        if user.role == "customer"
+        else reservation_input.customer_phone
+    )
+    if customer_phone:  # 번호 없는 예약끼리는 같은 손님으로 보지 않는다.
         count = (
             db.query(Reservation)
-            .filter(Reservation.customer_phone == user.phonenumber)
+            .filter(Reservation.customer_phone == customer_phone)
             .count()
         )
         if count >= 3:
@@ -1392,16 +1403,13 @@ def register_reservation(
         existed_reservation = (
             db.query(Reservation)
             .filter(
-                Reservation.customer_phone == user.phonenumber,
+                Reservation.customer_phone == customer_phone,
                 Reservation.table_id == db_table.id,
             )
             .first()
         )
         if existed_reservation is not None:
             return "RESERVATION ALREADY EXISTS"
-    else:
-        if not is_company_staff:
-            return "PERMISSION DENIED"
 
     db_table.reserved_at = reservation_input.reservation_time
     db_reservation = Reservation(
@@ -1412,11 +1420,7 @@ def register_reservation(
             if user.role == "customer"
             else reservation_input.customer_name
         ),
-        customer_phone=(
-            user.phonenumber
-            if user.role == "customer"
-            else reservation_input.customer_phone
-        ),
+        customer_phone=customer_phone,
         bid_price=reservation_input.bid_price,  # 가격만 입력 시
         is_fixed=reservation_input.is_fixed,
     )
@@ -1960,7 +1964,7 @@ def delete_reservation(
 
 
 # ========================
-# SLIP 손님 입찰 (서버 간 호출 전용). 손님 식별은 slip_user_id.
+# SLIP 손님 입찰 (서버 간 호출 전용). 손님 식별은 customer_phone(직원이 등록한 예약 포함).
 # ========================
 SLIP_MAX_BIDS = 3
 SLIP_CHANGE_LOCK = timedelta(hours=1)  # 도착 1시간 전부터 취소·시간 변경 불가 (금액 변경은 가능)
@@ -2007,10 +2011,10 @@ def get_reservation_counts_by_company(db: Session, company_id: str) -> dict:
     return {table_id: count for table_id, count in rows}
 
 
-def get_slip_reservations(db: Session, slip_user_id: str):
+def get_slip_reservations(db: Session, customer_phone: str):
     return (
         db.query(Reservation)
-        .filter(Reservation.slip_user_id == slip_user_id)
+        .filter(Reservation.customer_phone == customer_phone)
         .order_by(Reservation.created_at.asc())
         .all()
     )
@@ -2043,7 +2047,7 @@ def register_slip_reservation(
 
     count = (
         db.query(Reservation)
-        .filter(Reservation.slip_user_id == slip_user_id)
+        .filter(Reservation.customer_phone == customer_phone)
         .count()
     )
     if count >= SLIP_MAX_BIDS:
@@ -2051,7 +2055,7 @@ def register_slip_reservation(
     existed_reservation = (
         db.query(Reservation)
         .filter(
-            Reservation.slip_user_id == slip_user_id,
+            Reservation.customer_phone == customer_phone,
             Reservation.table_id == db_table.id,
         )
         .first()
@@ -2087,12 +2091,12 @@ def register_slip_reservation(
 def update_slip_reservation(
     db: Session,
     reservation_id: int,
-    slip_user_id: str,
+    customer_phone: str,
     bid_price: Optional[int],
     reservation_time: Optional[datetime],
 ):
     db_reservation = get_reservation(db, reservation_id)
-    if db_reservation is None or db_reservation.slip_user_id != slip_user_id:
+    if db_reservation is None or db_reservation.customer_phone != customer_phone:
         return "RESERVATION NOT FOUND"
     db_table = (
         db.query(TableMaster)
@@ -2132,9 +2136,9 @@ def update_slip_reservation(
     return db_reservation, db_table, outbid_reservation
 
 
-def delete_slip_reservation(db: Session, reservation_id: int, slip_user_id: str):
+def delete_slip_reservation(db: Session, reservation_id: int, customer_phone: str):
     db_reservation = get_reservation(db, reservation_id)
-    if db_reservation is None or db_reservation.slip_user_id != slip_user_id:
+    if db_reservation is None or db_reservation.customer_phone != customer_phone:
         return "RESERVATION NOT FOUND"
     db_table = get_table(db, db_reservation.table_id)
     if db_table is None:

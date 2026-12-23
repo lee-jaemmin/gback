@@ -32,6 +32,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from contextlib import asynccontextmanager
 from zoneinfo import ZoneInfo
+from urllib.parse import unquote
 import uuid
 import solapi_alimtalk
 import os
@@ -2697,7 +2698,7 @@ async def customer_update_reservation(
 # =====================
 # SLIP BRIDGE API
 # SLIP Edge Function(tablebid-bridge)만 호출한다. 손님 로그인은 SLIP이 확인하고,
-# 여기서는 서버 간 비밀키와 SLIP 사용자 id만 믿는다. 비밀키가 없으면 전부 막힌다.
+# 여기서는 서버 간 비밀키와 SLIP이 인증해 넘긴 번호만 믿는다. 비밀키가 없으면 전부 막힌다.
 # =====================
 SLIP_USER_ID_PATTERN = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -2743,6 +2744,16 @@ def to_slip_server_phone(value: str) -> str:
     if value.strip().startswith("+") and 8 <= len(digits) <= 15:
         return f"+{digits}"
     raise HTTPException(status_code=400, detail="Invalid phone number")
+
+
+def get_slip_customer_phone(
+    _: None = Depends(verify_slip_bridge),
+    x_slip_user_phone: Optional[str] = Header(default=None),
+) -> str:
+    # 헤더에는 한글을 넣을 수 없어(이메일 인증 손님) SLIP이 encodeURIComponent로 보낸다.
+    if not x_slip_user_phone:
+        raise HTTPException(status_code=400, detail="Invalid phone number")
+    return to_slip_server_phone(unquote(x_slip_user_phone))
 
 
 SLIP_ERROR_STATUS = {
@@ -2890,10 +2901,10 @@ def slip_read_table_bids(
 
 @app.get("/slip/mybids", response_model=list[schemas.SlipMyBidResponse])
 def slip_read_my_bids(
-    slip_user_id: str = Depends(get_slip_user_id),
+    customer_phone: str = Depends(get_slip_customer_phone),
     db: Session = Depends(get_db),
 ):
-    my_reservations = crud.get_slip_reservations(db, slip_user_id)
+    my_reservations = crud.get_slip_reservations(db, customer_phone)
     result = []
     for reservation in my_reservations:
         reservations_by_table = crud.get_reservations_by_table(db, reservation.table_id)
@@ -2966,13 +2977,13 @@ async def slip_update_bid(
     reservation_id: int,
     bid_update: schemas.SlipBidUpdate,
     background_tasks: BackgroundTasks,
-    slip_user_id: str = Depends(get_slip_user_id),
+    customer_phone: str = Depends(get_slip_customer_phone),
     db: Session = Depends(get_db),
 ):
     result = crud.update_slip_reservation(
         db,
         reservation_id,
-        slip_user_id,
+        customer_phone,
         bid_update.bid_price,
         bid_update.reservation_time,
     )
@@ -2990,11 +3001,11 @@ async def slip_update_bid(
 async def slip_delete_bid(
     reservation_id: int,
     background_tasks: BackgroundTasks,
-    slip_user_id: str = Depends(get_slip_user_id),
+    customer_phone: str = Depends(get_slip_customer_phone),
     db: Session = Depends(get_db),
 ):
     db_reservation = crud.get_reservation(db, reservation_id)
-    if db_reservation is None or db_reservation.slip_user_id != slip_user_id:
+    if db_reservation is None or db_reservation.customer_phone != customer_phone:
         raise HTTPException(status_code=404, detail="Reservation not found")
     company_id = db_reservation.table.company_id
     deleted_staff_payload = schemas.ReservationResponse.model_validate(
@@ -3004,7 +3015,7 @@ async def slip_delete_bid(
         db_reservation
     ).model_dump(mode="json")
 
-    result = crud.delete_slip_reservation(db, reservation_id, slip_user_id)
+    result = crud.delete_slip_reservation(db, reservation_id, customer_phone)
     raise_slip_error(result)
     table, was_fixed = result
 
