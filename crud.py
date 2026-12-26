@@ -2531,6 +2531,26 @@ def get_histories_by_table_and_business_date(
     )
 
 
+def get_histories_by_company_and_time_range(
+    db: Session, company_id: str, start_time: datetime, end_time: datetime
+):
+    if start_time.tzinfo is None:
+        start_time = start_time.replace(tzinfo=KST)
+    if end_time.tzinfo is None:
+        end_time = end_time.replace(tzinfo=KST)
+
+    return (
+        db.query(TableHistory)
+        .filter(
+            TableHistory.company_id == company_id,
+            TableHistory.out_at >= start_time.astimezone(UTC),
+            TableHistory.out_at <= end_time.astimezone(UTC),
+        )
+        .order_by(TableHistory.out_at.desc())
+        .all()
+    )
+
+
 def get_histories_by_company_and_business_date(
     db: Session,
     company_id: str,

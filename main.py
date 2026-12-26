@@ -3336,6 +3336,8 @@ def read_histories_by_table(
 def read_histories_by_company(
     company_id: str,
     business_date: Optional[date] = None,
+    start_time: Optional[datetime] = None,
+    end_time: Optional[datetime] = None,
     firebase_claims: dict = Depends(get_verified_firebase_claims),
     db: Session = Depends(get_db),
 ):
@@ -3343,6 +3345,16 @@ def read_histories_by_company(
     db_company = crud.get_company(db, company_id)
     if db_company is None:
         raise HTTPException(status_code=404, detail="Company not found")
+
+    # 기간(start_time, end_time)을 주면 아웃 시각 기준으로 조회. 없으면 영업일 기준.
+    if (start_time is None) != (end_time is None):
+        raise HTTPException(
+            status_code=422, detail="start_time and end_time must be given together"
+        )
+    if start_time is not None and end_time is not None:
+        return crud.get_histories_by_company_and_time_range(
+            db, company_id, start_time, end_time
+        )
 
     target_business_date = business_date or crud.get_business_date()
     return crud.get_histories_by_company_and_business_date(
